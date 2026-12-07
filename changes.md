@@ -1,5 +1,13 @@
 # Changes
 
+2026.12.07 - Release packaging
+
+* Releases carry three files: VHDOneClick.exe, VHDOneClick-scripts.zip and SHA256SUMS.txt, plus GitHub's own source code zips. The loose .bat and .ps1 are gone; the scripts zip holds the stamped .ps1, the .bat, README and LICENSE
+* The release run unpacks the zip and checks what ships: all four files present, the .ps1 prints the tag's version, the .bat matches the tagged one, and the second integration run uses the .ps1 from the zip
+* README: unblock the zip before extracting, so the scripts run without a security prompt
+
+Reasons for changes: almost everyone takes the exe, browsers warn on a downloaded .bat but not on a zip, and two loose script files next to the exe made the release page harder to read.
+
 2026.12.06 - Performance / Bug fixes / Release workflow
 
 * \Users is left alone when a group every user is in (Everyone, Authenticated Users, INTERACTIVE, BUILTIN\Users) can already list it. Any ACL change on \Users makes Windows re-check inheritance under every profile, which cost about 400 s on a 445 GB image

@@ -54,8 +54,6 @@ jobs:
           name: VHDOneClick-ci-${{ github.sha }}
           path: |
             out/VHDOneClick.exe
-            out/VHDOneClick-Main.ps1
-            out/VHDOneClick-Entrypoint.bat
             out/VHDOneClick-scripts.zip
             testResults.xml
           retention-days: 14

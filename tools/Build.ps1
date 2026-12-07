@@ -37,11 +37,8 @@ Invoke-ps2exe -inputFile $stamped -outputFile $exe -x64 -requireAdmin `
     -company 'rimoldetech' -copyright 'GPL-3.0-or-later' -version $fileVersion
 if (-not (Test-Path -LiteralPath $exe)) { throw 'PS2EXE did not produce VHDOneClick.exe.' }
 
-# Loose copies for the release. The .ps1 is the stamped build copy, so
-# -ShowVersion matches the exe. The .bat is the tagged file as is.
-Copy-Item -LiteralPath $stamped -Destination (Join-Path $out 'VHDOneClick-Main.ps1')
-Copy-Item -LiteralPath (Join-Path $repo 'VHDOneClick-Entrypoint.bat') -Destination (Join-Path $out 'VHDOneClick-Entrypoint.bat')
-
+# The scripts zip: the stamped .ps1 (so -ShowVersion matches the exe), the
+# tagged .bat as is, README and LICENSE.
 $zipStage = Join-Path $buildDir 'scripts'
 $null = New-Item -ItemType Directory -Path $zipStage
 Copy-Item -LiteralPath $stamped -Destination $zipStage
@@ -50,4 +47,4 @@ Copy-Item -LiteralPath (Join-Path $repo 'README.md') -Destination $zipStage
 Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination $zipStage
 Compress-Archive -Path (Join-Path $zipStage '*') -DestinationPath (Join-Path $out 'VHDOneClick-scripts.zip')
 
-Write-Output "Built $exe ($fileVersion), VHDOneClick-Main.ps1, VHDOneClick-Entrypoint.bat and VHDOneClick-scripts.zip"
+Write-Output "Built $exe ($fileVersion) and VHDOneClick-scripts.zip"

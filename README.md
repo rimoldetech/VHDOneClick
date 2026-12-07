@@ -34,10 +34,10 @@ The original image is never written. Everything goes into a differencing disk ne
 
 ### The scripts
 
-For people who will not run an unsigned exe, each release also has `VHDOneClick-Entrypoint.bat` and `VHDOneClick-Main.ps1` as loose files, built from the same tag as the exe, plus `VHDOneClick-scripts.zip` with both inside. Same logic, plain text you can read first.
+For people who will not run an unsigned exe, each release also has `VHDOneClick-scripts.zip`: `VHDOneClick-Entrypoint.bat` and `VHDOneClick-Main.ps1`, built from the same tag as the exe, plus this README and the LICENSE. Same logic, plain text you can read first.
 
-1. Download `VHDOneClick-Entrypoint.bat` and `VHDOneClick-Main.ps1` (or unzip them from the zip) into the image folder.
-2. Right-click each file, open **Properties** and tick **Unblock**, since Windows shows a security prompt for a downloaded `.bat`. The `.ps1` runs either way, because the `.bat` passes `-ExecutionPolicy Bypass`.
+1. Right-click the zip, open **Properties** and tick **Unblock**, then extract it into the image folder. Unblocking the zip first means the extracted files are not marked as downloaded, so Windows does not prompt when the `.bat` runs. The `.ps1` runs either way, because the `.bat` passes `-ExecutionPolicy Bypass`.
+2. Keep `VHDOneClick-Entrypoint.bat` and `VHDOneClick-Main.ps1` in the same folder. The `.bat` looks for the `.ps1` next to itself.
 3. Right-click `VHDOneClick-Entrypoint.bat` and choose **Run as administrator**.
 4. Everything else works the same as the exe. Parameters go after the batch file name: `VHDOneClick-Entrypoint.bat -Mount -Deep`.
 
@@ -88,7 +88,7 @@ Exit codes: `0` success, `1` error, `2` mounted but some permissions failed, `3`
 
 **Why the old version failed.** It granted `BUILTIN\Administrators`, which images already had. Explorer runs non-elevated, and in a non-elevated token Administrators is deny-only, so that grant did nothing for browsing. v2 grants the actual user's SID.
 
-**The permission pass.** `\Users` only needs to be listable. Images almost always let `BUILTIN\Users` or Everyone list it already, and then the tool leaves it alone, since any ACL change on `\Users` makes Windows re-check inheritance under every profile (about 400 s on a 445 GB image). Otherwise it gets a plain read grant. On each profile root (`X:\Users\<name>`) it adds one inheritable ACE for the user and lets Windows propagate it to children that inherit. Then it walks the first three folder levels of each profile and checks each folder with `Get-Acl`. Folders with protected ACLs (inheritance turned off) get a recursive grant on that subtree only. If `icacls` hits access denied, it runs `takeown /a` on exactly the entry that refused, file or folder, and grants that entry alone. A recursive grant that hits a few locked files deep inside (app registry hives under `AppData\Local\Packages` do this) fixes those files one by one, up to 500 per subtree. `-Deep` does the recursive grant over every profile instead of the three-level check. Anything already granted is skipped, so a retry after failures costs a walk, not a full pass.
+**The permission pass.** `\Users` only needs to be listable. Images almost always let `BUILTIN\Users` or Everyone list it already, and then the tool leaves it alone, since any ACL change on `\Users` makes Windows re-check inheritance under every profile (several minutes on a large image). Otherwise it gets a plain read grant. On each profile root (`X:\Users\<name>`) it adds one inheritable ACE for the user and lets Windows propagate it to children that inherit. Then it walks the first three folder levels of each profile and checks each folder with `Get-Acl`. Folders with protected ACLs (inheritance turned off) get a recursive grant on that subtree only. If `icacls` hits access denied, it runs `takeown /a` on exactly the entry that refused, file or folder, and grants that entry alone. A recursive grant that hits a few locked files deep inside (app registry hives under `AppData\Local\Packages` do this) fixes those files one by one, up to 500 per subtree. `-Deep` does the recursive grant over every profile instead of the three-level check. Anything already granted is skipped, so a retry after failures costs a walk, not a full pass.
 
 **How a recursive grant works.** The tool lists the subtree first, without reading ACLs. Any folder with nothing below it but plain files and folders goes to `icacls /T` in one call. A folder that holds a link, a path near the 260-character limit or a folder that cannot be listed gets walked one entry at a time instead. Windows PowerShell 5.1 cannot list a folder whose path is past about 240 characters, so such a folder gets a grant on itself and its contents inherit it. A file inside one with inheritance turned off is the one case the tool does not reach.
 
@@ -128,7 +128,7 @@ Measured numbers go here once they exist. Nothing is measured yet, so treat "muc
 ## Security notes
 
 - **Do not run anything from the mounted volume.** If the image came from someone else, treat it as untrusted. Opening it at all means Windows' NTFS driver parses data someone else controls.
-- **Loose scripts are tamperable.** The tool runs elevated. If you use the `.ps1` and `.bat` from a folder other people can write to, someone could swap them. The exe embeds the script, so this applies to the loose files and the scripts zip, not the exe. Each one is in `SHA256SUMS.txt` and the attestation. Verify the exe with its hash, and the signature once releases are signed.
+- **Loose scripts are tamperable.** The tool runs elevated. If you use the `.ps1` and `.bat` from a folder other people can write to, someone could swap them. The exe embeds the script, so this applies to the scripts from the zip, not the exe. The zip is in `SHA256SUMS.txt` and the attestation; once extracted, the files are only as safe as the folder they sit in. Verify the exe with its hash, and the signature once releases are signed.
 - **Grants are narrow by default.** Only the detected user gets access. `-GrantAllUsers` is opt-in.
 - **`-ExecutionPolicy Bypass`** only appears in the batch launcher and only affects that one PowerShell process. The exe does not need it.
 - **diskpart commands** go over stdin. If that fails they go into a randomly named file in `%SystemRoot%\Temp`, created with create-new semantics so a file planted under the same name cannot be reused. That folder lets standard users create files but not open each other's, so this is narrower than the user's own `%TEMP%`.
@@ -175,7 +175,7 @@ D through Z are all taken. Disconnect a drive or network share.
 The console printed a failure count split by cause, and the log has the paths. Run the tool again with `-Mount`, which retries. If the same folders keep failing, run with `-Mount -Deep`. If that fails too, run with `-Reset` and open an issue with the log.
 
 **Windows Defender or SmartScreen flags the exe**
-PS2EXE output gets flagged more often than most programs, since its launcher stub is common in malware. Check the hash, use the loose `.bat` and `.ps1`, or report the false positive to Microsoft. Signed releases flag far less.
+PS2EXE output gets flagged more often than most programs, since its launcher stub is common in malware. Check the hash, use the scripts zip, or report the false positive to Microsoft. Signed releases flag far less.
 
 ## Building
 
@@ -188,7 +188,7 @@ To build locally on Windows:
 3. `powershell -NoProfile -File tools\Build.ps1 -Version 2.0.0-local -OutDir out`
 4. From an elevated prompt: `powershell -NoProfile -File tests\Integration.ps1 -Exe out\VHDOneClick.exe`
 
-Now `out\` holds `VHDOneClick.exe`, `VHDOneClick-Main.ps1`, `VHDOneClick-Entrypoint.bat` and `VHDOneClick-scripts.zip`, the same as a release minus signing.
+Now `out\` holds `VHDOneClick.exe` and `VHDOneClick-scripts.zip`, the same as a release minus signing.
 
 ## License
 

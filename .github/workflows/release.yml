@@ -6,7 +6,7 @@ name: Release
 #      once the release is published, so a draft is not enough.
 #   2. Actions > Release > Run workflow > pick that tag under "Use workflow
 #      from" > Run workflow.
-# The workflow tests the tag, builds the exe and the stamped scripts from it,
+# The workflow tests the tag, builds the exe and the scripts zip from it,
 # signs when SignPath is configured, attests, and attaches the files and
 # generated notes to that existing release. Rerunning on the same tag
 # replaces the files and the generated notes block; text typed into the
@@ -97,23 +97,29 @@ jobs:
           Write-Output $out
           if ($code -ne 0) { throw "VHDOneClick.exe -ShowVersion exited $code" }
           if (($out -join ' ') -notmatch [regex]::Escape('${{ steps.ver.outputs.version }}')) { throw 'Version stamp missing from the exe' }
-          $ps1 = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\out\VHDOneClick-Main.ps1 -ShowVersion
+          # Check the scripts as they ship: unpacked from the zip, outside out\.
+          $zipDir = Join-Path $env:RUNNER_TEMP 'scripts-zip'
+          Expand-Archive -LiteralPath .\out\VHDOneClick-scripts.zip -DestinationPath $zipDir -Force
+          foreach ($f in 'VHDOneClick-Main.ps1', 'VHDOneClick-Entrypoint.bat', 'README.md', 'LICENSE') {
+            if (-not (Test-Path -LiteralPath (Join-Path $zipDir $f))) { throw "$f missing from the scripts zip" }
+          }
+          $ps1 = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $zipDir 'VHDOneClick-Main.ps1') -ShowVersion
           if ($LASTEXITCODE -ne 0) { throw "VHDOneClick-Main.ps1 -ShowVersion exited $LASTEXITCODE" }
           Write-Output $ps1
-          if (($ps1 -join ' ') -notmatch [regex]::Escape('${{ steps.ver.outputs.version }}')) { throw 'Version stamp missing from the .ps1' }
-          $batOut = (Get-FileHash -LiteralPath .\out\VHDOneClick-Entrypoint.bat -Algorithm SHA256).Hash
+          if (($ps1 -join ' ') -notmatch [regex]::Escape('${{ steps.ver.outputs.version }}')) { throw 'Version stamp missing from the .ps1 in the zip' }
+          $batZip = (Get-FileHash -LiteralPath (Join-Path $zipDir 'VHDOneClick-Entrypoint.bat') -Algorithm SHA256).Hash
           $batTag = (Get-FileHash -LiteralPath .\VHDOneClick-Entrypoint.bat -Algorithm SHA256).Hash
-          if ($batOut -ne $batTag) { throw 'Released .bat differs from the tagged one' }
+          if ($batZip -ne $batTag) { throw 'The .bat in the zip differs from the tagged one' }
 
       - name: Integration test (exe)
         if: vars.SKIP_INTEGRATION != 'true'
         shell: powershell
         run: .\tests\Integration.ps1 -Exe "$PWD\out\VHDOneClick.exe"
 
-      - name: Integration test (stamped .ps1)
+      - name: Integration test (.ps1 from the zip)
         if: vars.SKIP_INTEGRATION != 'true'
         shell: powershell
-        run: .\tests\Integration.ps1 -Script "$PWD\out\VHDOneClick-Main.ps1"
+        run: .\tests\Integration.ps1 -Script (Join-Path $env:RUNNER_TEMP 'scripts-zip\VHDOneClick-Main.ps1')
 
       # GitHub does not allow secrets in a step's if:, so this step reads them
       # and hands on a flag. The token stays out of every other step's env.
@@ -169,7 +175,7 @@ jobs:
         shell: pwsh
         run: |
           Set-Location out
-          $lines = foreach ($f in 'VHDOneClick.exe', 'VHDOneClick-Main.ps1', 'VHDOneClick-Entrypoint.bat', 'VHDOneClick-scripts.zip') {
+          $lines = foreach ($f in 'VHDOneClick.exe', 'VHDOneClick-scripts.zip') {
             '{0}  {1}' -f (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant(), $f
           }
           [IO.File]::WriteAllText((Join-Path $PWD 'SHA256SUMS.txt'), (($lines -join "`n") + "`n"))
@@ -181,8 +187,6 @@ jobs:
         with:
           subject-path: |
             out/VHDOneClick.exe
-            out/VHDOneClick-Main.ps1
-            out/VHDOneClick-Entrypoint.bat
             out/VHDOneClick-scripts.zip
 
       # --clobber, so a rerun on the same tag replaces the files.
@@ -191,7 +195,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          & gh release upload $env:TAG out/VHDOneClick.exe out/VHDOneClick-Main.ps1 out/VHDOneClick-Entrypoint.bat out/VHDOneClick-scripts.zip out/SHA256SUMS.txt --clobber --repo $env:GITHUB_REPOSITORY
+          & gh release upload $env:TAG out/VHDOneClick.exe out/VHDOneClick-scripts.zip out/SHA256SUMS.txt --clobber --repo $env:GITHUB_REPOSITORY
           if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed' }
 
       - name: Release notes

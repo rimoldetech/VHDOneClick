@@ -2,7 +2,7 @@
 # files (GitHub windows-latest, or a local Windows VM).
 #
 #   powershell -NoProfile -File tests\Integration.ps1 -Exe out\VHDOneClick.exe
-#   powershell -NoProfile -File tests\Integration.ps1 -Script out\VHDOneClick-Main.ps1
+#   powershell -NoProfile -File tests\Integration.ps1 -Script <unzipped VHDOneClick-scripts.zip>\VHDOneClick-Main.ps1
 #   powershell -NoProfile -File tests\Integration.ps1        (runs the repo .ps1)
 #
 # Builds a small NTFS image with a Users\test profile that has explicit,
