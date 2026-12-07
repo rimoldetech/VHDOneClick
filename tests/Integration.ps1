@@ -8,7 +8,9 @@
 # Builds a small NTFS image with a Users\test profile that has explicit,
 # protected DACLs, and every way out of the image a link can offer: a
 # junction, a directory symlink, a file symlink and a volume mount point,
-# all aimed at the host. Runs the tool against it with a fake SID, in normal
+# all aimed at the host. Runs the tool against it with the SID of a temporary
+# local user (created and deleted here; icacls refuses SIDs it cannot
+# resolve, so a made-up one will not do), in normal
 # and -Deep mode, and checks: ACEs present (past MAX_PATH and behind a
 # SYSTEM-only folder too), host ACLs untouched, parent read-only and
 # unchanged, marker hidden inside the diff, logs next to the image, toggle,
@@ -27,7 +29,11 @@ $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $mainScript = Join-Path $repo 'VHDOneClick-Main.ps1'
 if ($Script) { $mainScript = (Resolve-Path -LiteralPath $Script).Path }
-$fakeSid = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
+# A SID no machine knows. Only used to check the tool refuses it up front.
+$unknownSid = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
+$testUser = 'vhdoc-it-' + (Get-Random -Minimum 10000 -Maximum 99999)
+$testUserMade = $false
+$testSid = $null
 $hostDir = Join-Path $env:SystemDrive ('vhdoneclick-host-' + [IO.Path]::GetRandomFileName())
 $failures = New-Object System.Collections.Generic.List[string]
 $substLetters = New-Object System.Collections.Generic.List[string]
@@ -136,7 +142,26 @@ $hostVolLetter = $null
 $longSeg = 'L' * 60
 $longRel = @($longSeg, $longSeg, $longSeg, $longSeg) -join '\'
 
+function Invoke-Quiet {
+    # Runs a native command with stderr folded into the output. Windows
+    # PowerShell 5.1 turns redirected stderr into an error record, and with
+    # ErrorActionPreference Stop that ends the script, so relax it here.
+    param([scriptblock]$Command)
+    $ErrorActionPreference = 'Continue'
+    $out = @(& $Command 2>&1 | ForEach-Object { "$_" })
+    [pscustomobject]@{ ExitCode = $LASTEXITCODE; Output = $out }
+}
+
 try {
+    # A real account to grant. net user prompts when a password is over 14
+    # characters, so this one is exactly 14.
+    $pw = 'Aa1!' + [guid]::NewGuid().ToString('N').Substring(0, 10)
+    $nu = Invoke-Quiet { & net.exe user $testUser $pw /add }
+    if ($nu.ExitCode -ne 0) { throw ('net user /add failed: ' + ($nu.Output -join ' | ')) }
+    $testUserMade = $true
+    $testSid = (New-Object Security.Principal.NTAccount($env:COMPUTERNAME, $testUser)).Translate([Security.Principal.SecurityIdentifier]).Value
+    Write-Host ('Test user {0} is {1}' -f $testUser, $testSid)
+
     # Host targets for the links: a folder on the system drive, and a small
     # separate volume for the mount point, so a broken build cannot touch C:\.
     $null = New-Item -ItemType Directory -Path $hostDir -Force
@@ -197,30 +222,34 @@ try {
     # ACE failures below.
     $pre = Join-Path $WorkDir 'icacls-preflight'
     $null = New-Item -ItemType Directory -Path $pre -Force
-    $preOut = @(& icacls.exe $pre /grant ('*' + $fakeSid + ':(OI)(CI)F') /C /L /Q 2>&1 | ForEach-Object { "$_" })
-    $preCode = $LASTEXITCODE
-    Write-Host ('icacls preflight exit {0}: {1}' -f $preCode, ($preOut -join ' | '))
-    Assert-True (($preCode -eq 0) -and (Test-HasSid $pre $fakeSid)) 'icacls grants the test SID on a plain folder'
+    $preRun = Invoke-Quiet { & icacls.exe $pre /grant ('*' + $testSid + ':(OI)(CI)F') /C /L /Q }
+    Write-Host ('icacls preflight exit {0}: {1}' -f $preRun.ExitCode, ($preRun.Output -join ' | '))
+    Assert-True (($preRun.ExitCode -eq 0) -and (Test-HasSid $pre $testSid)) 'icacls grants the test SID on a plain folder'
 
     # Version smoke test.
     $code = Invoke-Tool @('-ShowVersion')
     Assert-True ($code -eq 0) '-ShowVersion exits 0'
 
+    # A SID this machine cannot resolve is refused before anything is mounted.
+    $code = Invoke-Tool @('-Image', $parent, '-Sid', $unknownSid, '-Mount')
+    Assert-True ($code -eq 1) ('unresolvable -Sid exits 1 (got {0})' -f $code)
+    Assert-True (-not (Test-Path -LiteralPath $diff)) 'unresolvable -Sid created no diff'
+
     # First mount, normal mode, default access F.
-    $code = Invoke-Tool @('-Image', $parent, '-Sid', $fakeSid, '-Mount')
+    $code = Invoke-Tool @('-Image', $parent, '-Sid', $testSid, '-Mount')
     Assert-True ($code -eq 0) ('first mount exits 0 (got {0})' -f $code)
     Assert-True ((Get-DiskImage -ImagePath $diff).Attached) 'diff is attached'
     $X = (Get-DiffLetter $diff) + ':'
     Assert-True ($X.Length -eq 2) ('diff has a drive letter ({0})' -f $X)
 
-    Assert-True (Test-HasSid "$X\Users" $fakeSid) 'ACE on \Users'
-    Assert-True (Test-HasSid "$X\Users\test" $fakeSid) 'ACE on profile root'
-    Assert-True (Test-HasSid "$X\Users\test\Documents" $fakeSid) 'ACE inherited by Documents'
-    Assert-True (Test-HasSid "$X\Users\test\Documents\doc.txt" $fakeSid) 'ACE inherited by a file'
-    Assert-True (Test-HasSid "$X\Users\test\Private" $fakeSid) 'ACE on protected subfolder (repair)'
-    Assert-True (Test-HasSid "$X\Users\test\Private\Deeper\secret.txt" $fakeSid) 'ACE under nested protected folder (repair)'
-    Assert-True (Test-HasSid "$X\Users\test\Locked" $fakeSid) 'ACE on SYSTEM-only folder (takeown fallback)'
-    Assert-True (Test-HasSid "$X\Users\test\Locked\locked.txt" $fakeSid) 'ACE on a file in the SYSTEM-only folder'
+    Assert-True (Test-HasSid "$X\Users" $testSid) 'ACE on \Users'
+    Assert-True (Test-HasSid "$X\Users\test" $testSid) 'ACE on profile root'
+    Assert-True (Test-HasSid "$X\Users\test\Documents" $testSid) 'ACE inherited by Documents'
+    Assert-True (Test-HasSid "$X\Users\test\Documents\doc.txt" $testSid) 'ACE inherited by a file'
+    Assert-True (Test-HasSid "$X\Users\test\Private" $testSid) 'ACE on protected subfolder (repair)'
+    Assert-True (Test-HasSid "$X\Users\test\Private\Deeper\secret.txt" $testSid) 'ACE under nested protected folder (repair)'
+    Assert-True (Test-HasSid "$X\Users\test\Locked" $testSid) 'ACE on SYSTEM-only folder (takeown fallback)'
+    Assert-True (Test-HasSid "$X\Users\test\Locked\locked.txt" $testSid) 'ACE on a file in the SYSTEM-only folder'
     Assert-True ((Get-HostSddl) -eq $hostSddlBefore) 'host ACLs untouched by the normal pass (junction, symlinks, mount point)'
 
     Assert-True ((Get-Item -LiteralPath $parent).IsReadOnly) 'parent is read-only'
@@ -231,25 +260,25 @@ try {
         Assert-True ([bool]($marker.Attributes -band [IO.FileAttributes]::Hidden)) 'marker is hidden'
         Assert-True (-not ($marker.Attributes -band [IO.FileAttributes]::System)) 'marker is not System'
         $m = Get-Content -LiteralPath $marker.FullName -Raw | ConvertFrom-Json
-        Assert-True ([bool](@($m.grants | Where-Object { $_.sid -eq $fakeSid -and $_.complete }).Count)) 'marker records the SID as complete'
+        Assert-True ([bool](@($m.grants | Where-Object { $_.sid -eq $testSid -and $_.complete }).Count)) 'marker records the SID as complete'
     }
 
     $logs = @(Get-ChildItem -LiteralPath (Join-Path $WorkDir 'VHDOneClick-logs') -Filter '*.log' -ErrorAction SilentlyContinue)
     Assert-True ($logs.Count -ge 1) 'log written next to the image'
 
     # Lowering the access level on an existing diff must stop, not silently keep F.
-    $code = Invoke-Tool @('-Image', $parent, '-Sid', $fakeSid, '-Mount', '-Access', 'RX')
+    $code = Invoke-Tool @('-Image', $parent, '-Sid', $testSid, '-Mount', '-Access', 'RX')
     Assert-True ($code -eq 1) ('-Access RX over an F diff exits 1 (got {0})' -f $code)
     Assert-True ((Get-DiskImage -ImagePath $diff).Attached) 'still mounted after the refused downgrade'
 
     # Permission flags on a mounted image re-run the pass instead of unmounting.
-    $code = Invoke-Tool @('-Image', $parent, '-Sid', $fakeSid, '-Deep')
+    $code = Invoke-Tool @('-Image', $parent, '-Sid', $testSid, '-Deep')
     Assert-True ($code -eq 0) ('-Deep on a mounted image exits 0 (got {0})' -f $code)
     Assert-True ((Get-DiskImage -ImagePath $diff).Attached) '-Deep without -Mount did not unmount'
     Assert-True ((Get-HostSddl) -eq $hostSddlBefore) 'host ACLs untouched by -Deep (junction, symlinks, mount point)'
     $q = Use-Subst "$X\Users\test\Documents\LongTop"
-    Assert-True (Test-HasSid "$q\$longRel" $fakeSid) 'ACE on a folder past MAX_PATH after -Deep'
-    Assert-True (Test-HasSid "$q\$longRel\deep.txt" $fakeSid) 'ACE on a file past MAX_PATH after -Deep'
+    Assert-True (Test-HasSid "$q\$longRel" $testSid) 'ACE on a folder past MAX_PATH after -Deep'
+    Assert-True (Test-HasSid "$q\$longRel\deep.txt" $testSid) 'ACE on a file past MAX_PATH after -Deep'
     Remove-Subst $q
 
     # Toggle: no arguments unmounts.
@@ -259,7 +288,7 @@ try {
 
     # Remount an existing diff: marker skips the permission pass.
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $code = Invoke-Tool @('-Image', $parent, '-Sid', $fakeSid)
+    $code = Invoke-Tool @('-Image', $parent, '-Sid', $testSid)
     $sw.Stop()
     Assert-True ($code -eq 0) 'remount exits 0'
     Write-Host ('Remount of existing diff took {0:N1} s' -f $sw.Elapsed.TotalSeconds)
@@ -268,12 +297,12 @@ try {
     Assert-True (-not (Get-DiskImage -ImagePath $diff).Attached) '-Unmount unmounted'
 
     # -Reset applies a lower level on a fresh diff.
-    $code = Invoke-Tool @('-Image', $parent, '-Sid', $fakeSid, '-Reset', '-Access', 'RX')
+    $code = Invoke-Tool @('-Image', $parent, '-Sid', $testSid, '-Reset', '-Access', 'RX')
     Assert-True ($code -eq 0) ('-Reset -Access RX exits 0 (got {0})' -f $code)
     $X = (Get-DiffLetter $diff) + ':'
     $rx = [int][Security.AccessControl.FileSystemRights]::ReadAndExecute
     $full = [int][Security.AccessControl.FileSystemRights]::FullControl
-    $rights = Get-SidRights -Path "$X\Users\test" -SidValue $fakeSid
+    $rights = Get-SidRights -Path "$X\Users\test" -SidValue $testSid
     Assert-True ((($rights -band $rx) -eq $rx) -and (($rights -band $full) -ne $full)) 'after -Reset -Access RX the profile root grants ReadAndExecute, not FullControl'
     $null = Invoke-Tool @('-Image', $parent, '-Unmount')
 
@@ -318,6 +347,7 @@ finally {
     }
     Remove-Item -LiteralPath $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $hostDir -Recurse -Force -ErrorAction SilentlyContinue
+    if ($testUserMade) { $null = Invoke-Quiet { & net.exe user $testUser /delete } }
 }
 
 if ($failures.Count -gt 0) {

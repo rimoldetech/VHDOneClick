@@ -47,7 +47,9 @@ three levels.
 Clear the read-only flag the tool set on the image, then exit.
 
 .PARAMETER Sid
-Grant this SID instead of the detected user.
+Grant this SID instead of the detected user. It must resolve to an
+account on this machine (local, or a domain it can reach), since icacls
+refuses SIDs it cannot resolve.
 
 .PARAMETER ShowVersion
 Print the version and exit.
@@ -1489,6 +1491,11 @@ function Invoke-Main {
     if ($Reset -and $Unmount) { Stop-Tool 1 '-Reset and -Unmount cannot be used together.' }
     if ($ClearReadOnly -and ($Mount -or $Reset)) { Stop-Tool 1 '-ClearReadOnly runs on its own. Do not combine it with -Mount or -Reset.' }
     if ($Sid -and -not (Test-SidString $Sid)) { Stop-Tool 1 ('Not a valid SID: ' + $Sid) }
+    # icacls refuses to grant a SID it cannot resolve ("No mapping between
+    # account names and security IDs was done"), so fail here, before mounting.
+    if ($Sid -and (Get-SidDisplayName $Sid) -eq '(unresolved)') {
+        Stop-Tool 1 ('This machine cannot resolve {0} to an account, and icacls will not grant a SID it cannot resolve. Pass the SID of an account this machine knows.' -f $Sid)
+    }
 
     if (-not (Test-IsAdmin)) {
         Stop-Tool 1 'Administrator rights are required to mount disk images. Run as administrator.'

@@ -1,5 +1,13 @@
 # Changes
 
+2026.12.06 - Bug fixes
+
+* -Sid with a SID this machine cannot resolve now stops before mounting with a plain message. icacls refuses such SIDs ("No mapping between account names and security IDs was done"), which used to fail every grant after the image was already mounted
+* Integration test grants to a temporary local user it creates and deletes, instead of a made-up SID, and checks that an unresolvable -Sid is refused up front
+* Integration test: native commands whose stderr is captured run with ErrorActionPreference relaxed, since Windows PowerShell 5.1 turns that stderr into a terminating error
+
+Reasons for changes: the preflight added earlier today showed icacls rejecting the test's made-up SID, which explained every failed grant in the first CI run.
+
 2026.12.06 - Diagnostics
 
 * When a permission pass has failures, the console also prints the first one: the icacls exit code, the path and icacls' own message

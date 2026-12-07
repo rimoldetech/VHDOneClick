@@ -61,7 +61,7 @@ No parameters is the normal path: mount if unmounted, unmount if mounted.
 | `-Access F\|M\|RX` | Access level granted, to the detected user and, with `-GrantAllUsers`, to `BUILTIN\Users`. Default `F` (full), since writes land in a throwaway diff. Raising it works on an existing diff; lowering it needs `-Reset`, and the tool stops and says so. |
 | `-Deep` | Walk every folder and file in every profile instead of the first three levels. Slower, for when you want certainty. |
 | `-ClearReadOnly` | Clear the read-only flag the tool set on the image, then exit. |
-| `-Sid <SID>` | Grant this SID instead of the detected user. Mostly for testing. |
+| `-Sid <SID>` | Grant this SID instead of the detected user. It has to resolve to an account this machine knows, local or on a reachable domain, since icacls refuses SIDs it cannot resolve. The tool checks before mounting. |
 | `-ShowVersion` | Print the version and exit. |
 
 `-Deep`, `-Access`, `-GrantAllUsers` and `-Sid` never unmount. On a mounted image they re-run the permission pass, the same as `-Mount`.
