@@ -192,6 +192,16 @@ try {
     Dismount-DiskImage -ImagePath $parent | Out-Null
     $hashBefore = (Get-FileHash -LiteralPath $parent -Algorithm SHA256).Hash
 
+    # Preflight: the same icacls call the tool makes, on a plain folder, so a
+    # problem with icacls or the test SID shows up here and not as a wall of
+    # ACE failures below.
+    $pre = Join-Path $WorkDir 'icacls-preflight'
+    $null = New-Item -ItemType Directory -Path $pre -Force
+    $preOut = @(& icacls.exe $pre /grant ('*' + $fakeSid + ':(OI)(CI)F') /C /L /Q 2>&1 | ForEach-Object { "$_" })
+    $preCode = $LASTEXITCODE
+    Write-Host ('icacls preflight exit {0}: {1}' -f $preCode, ($preOut -join ' | '))
+    Assert-True (($preCode -eq 0) -and (Test-HasSid $pre $fakeSid)) 'icacls grants the test SID on a plain folder'
+
     # Version smoke test.
     $code = Invoke-Tool @('-ShowVersion')
     Assert-True ($code -eq 0) '-ShowVersion exits 0'
@@ -288,6 +298,15 @@ try {
     Assert-True ((Get-HostSddl) -eq $hostSddlBefore) 'host ACLs untouched at the end'
 }
 finally {
+    if ($failures.Count -gt 0) {
+        # The tool's logs hold every icacls error line. Print them before the
+        # work folder goes away.
+        $logDir = Join-Path $WorkDir 'VHDOneClick-logs'
+        foreach ($f in @(Get-ChildItem -LiteralPath $logDir -Filter '*.log' -ErrorAction SilentlyContinue | Sort-Object Name)) {
+            Write-Host ('===== ' + $f.Name)
+            Get-Content -LiteralPath $f.FullName | Out-Host
+        }
+    }
     foreach ($l in @($substLetters)) { & subst.exe $l /D 2>&1 | Out-Null }
     foreach ($p in @($diff, $parent, (Join-Path $WorkDir 'second.vhdx'), $hostVol)) {
         if (Test-Path -LiteralPath $p) {

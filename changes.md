@@ -1,5 +1,12 @@
 # Changes
 
+2026.12.06 - Diagnostics
+
+* When a permission pass has failures, the console also prints the first one: the icacls exit code, the path and icacls' own message
+* Integration test: an icacls preflight grants the test SID on a plain folder before anything else, and the tool's logs are printed when any check fails, before the work folder is deleted
+
+Reasons for changes: the first CI run of the integration test showed every grant failing, but the only record of why was the tool's log, which the test deletes during cleanup.
+
 2026.12.02 - Security patches / Backend overhaul / UX fixes
 
 * Recursive grants no longer give icacls /T a folder the tool has not listed first. /T walked into junctions despite /L and changed ACLs on the host drive. Clean subtrees still go to /T in one call; folders holding a link, a path near 260 characters or an unlistable folder get walked one entry at a time

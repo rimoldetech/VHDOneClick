@@ -99,6 +99,7 @@ $script:LogBuffer  = New-Object System.Collections.Generic.List[string]
 $script:ExitCode   = 0
 $script:FromExplorer = $null
 $script:FailureStats = @{ AccessDenied = 0; NotFound = 0; Other = 0 }
+$script:FirstFailure = ''
 
 # ------------------------------------------------------------
 #  Pure helpers (no system changes; covered by Pester)
@@ -1016,6 +1017,14 @@ function Invoke-GrantWithRetry {
         Write-Log ('icacls: ' + $l) -Level Detail -FileOnly
         $script:FailureStats[(Get-IcaclsFailureCategory $l)]++
     }
+    if ($res.Failures -gt 0 -and -not $script:FirstFailure) {
+        # The first failure goes on the console too, so a run with no log at
+        # hand (CI, a remote session) still shows what icacls said.
+        $first = @($res.ErrorLines | Select-Object -First 1)
+        $text = '(no error text)'
+        if ($first.Count) { $text = $first[0] }
+        $script:FirstFailure = 'icacls exit {0} on {1}: {2}' -f $res.ExitCode, $Path, $text
+    }
     return $res
 }
 
@@ -1306,6 +1315,7 @@ function Invoke-PermissionPass {
     $usersPath = $DriveLetter + ':\Users'
     $totalFailures = 0
     $script:FailureStats = @{ AccessDenied = 0; NotFound = 0; Other = 0 }
+    $script:FirstFailure = ''
     $sw = [Diagnostics.Stopwatch]::StartNew()
 
     if (-not (Test-Path -LiteralPath $usersPath)) {
@@ -1568,6 +1578,7 @@ function Invoke-Main {
     Write-Log ('Opened : {0} ({1:N1} GB)' -f $root, ($target.Size / 1GB)) -Level Ok
     if ($failures -gt 0) {
         Write-Log ('{0} permission failure(s): {1}. Run VHDOneClick with -Mount to retry. Details in the log.' -f $failures, (Format-FailureSummary -Total $failures -Stats $script:FailureStats)) -Level Warn
+        if ($script:FirstFailure) { Write-Log ('First  : ' + $script:FirstFailure) -Level Warn }
         $script:ExitCode = 2
         Wait-OnError
         return
