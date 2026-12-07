@@ -95,6 +95,11 @@ $script:VerifyDepth       = 3
 # Paths at or over this length get the \\?\ prefix, and a subtree that
 # contains one is walked by the script instead of handed to icacls /T.
 $script:LongPathAt        = 240
+# Cap on entries denied inside one /T grant that get their own takeown.
+$script:MaxTargetedRetries = 500
+# Every interactive user carries these: Everyone, Authenticated Users,
+# INTERACTIVE, BUILTIN\Users. Same SIDs on every machine.
+$script:EveryUserSids = @('S-1-1-0', 'S-1-5-11', 'S-1-5-4', 'S-1-5-32-545')
 
 $script:LogFile    = $null
 $script:LogBuffer  = New-Object System.Collections.Generic.List[string]
@@ -998,10 +1003,78 @@ function Invoke-Icacls {
     }
 }
 
+function Get-IcaclsDeniedPaths {
+    # Paths icacls reported as access denied, from lines like
+    # "G:\Users\x\file.dat: Access is denied." NTFS names cannot hold a
+    # colon, so the path is everything up to the first ": " after the drive.
+    param([string[]]$Lines)
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($l in @($Lines)) {
+        if ($l -match '^(?<p>(\\\\\?\\)?[A-Za-z]:\\[^:]*): Access is denied') {
+            $p = ConvertFrom-LongPath $Matches['p']
+            if ($seen.Add($p)) { $p }
+        }
+    }
+}
+
+function Get-FileGrants {
+    # The same grants without inheritance flags, for a single file.
+    param([string[]]$Grants)
+    @($Grants | ForEach-Object { $_ -replace '\(OI\)\(CI\)', '' })
+}
+
+function Repair-DeniedEntries {
+    # icacls /T skips an entry that shuts out Administrators and reports it as
+    # access denied. Taking ownership of the subtree root does nothing for it,
+    # so take ownership of each entry icacls named, on its own, and grant it on
+    # its own: folders with the inheritable grant, files without. Returns the
+    # result with the entries that now work taken out of the error lines and
+    # the failure count.
+    param([object]$Result, [string]$Root, [string[]]$Grants, [string]$DriveLetter)
+    $denied = @(Get-IcaclsDeniedPaths $Result.ErrorLines | Where-Object { $_ -ne $Root })
+    if ($denied.Count -eq 0) { return $Result }
+    if ($denied.Count -gt $script:MaxTargetedRetries) {
+        Write-Log ('{0} entries denied under {1}; retrying the first {2} one by one.' -f $denied.Count, $Root, $script:MaxTargetedRetries) -Level Detail -FileOnly
+        $denied = @($denied | Select-Object -First $script:MaxTargetedRetries)
+    }
+    $fixed = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($p in $denied) {
+        if (-not (Test-PathOnDrive -Path $p -DriveLetter $DriveLetter)) { continue }
+        # The scan found no links in this subtree, but check again before
+        # touching anything: never take ownership of or grant through a link.
+        $item = Get-Item -LiteralPath (ConvertTo-LongPath $p) -Force -ErrorAction SilentlyContinue
+        if ($item -and (Test-IsLinkEntry $item)) { continue }
+        $isDir = $false
+        if ($item) { $isDir = [bool]$item.PSIsContainer }
+        elseif (Test-Path -LiteralPath (ConvertTo-LongPath $p) -PathType Container) { $isDir = $true }
+        $g = $Grants
+        if (-not $isDir) { $g = Get-FileGrants $Grants }
+        $t = Invoke-Native -FilePath (Get-SystemTool 'takeown.exe') -ArgumentList @('/a', '/f', (ConvertTo-LongPath $p))
+        $r = Invoke-Icacls -Path $p -Grants $g -DriveLetter $DriveLetter
+        $ok = ($r.Failures -eq 0)
+        if ($ok) { $null = $fixed.Add($p) }
+        Write-Log ('takeown /a on {0} exit {1}, grant {2}' -f $p, $t.ExitCode, $(if ($ok) { 'ok' } else { 'still denied' })) -Level Detail -FileOnly
+    }
+    if ($fixed.Count -eq 0) { return $Result }
+    $lines = @($Result.ErrorLines | Where-Object {
+        $dp = @(Get-IcaclsDeniedPaths @($_))
+        -not ($dp.Count -and $fixed.Contains($dp[0]))
+    })
+    [pscustomobject]@{
+        Path       = $Result.Path
+        ExitCode   = $Result.ExitCode
+        Failures   = [Math]::Max(0, $Result.Failures - $fixed.Count)
+        ErrorLines = $lines
+        Denied     = [bool](@($lines | Where-Object { $_ -match 'Access is denied' }).Count)
+    }
+}
+
 function Invoke-GrantWithRetry {
-    # Grant; on access denied take ownership for Administrators on that one
-    # path (never /r) and retry once. Error lines from the final attempt go
-    # to the log and into the failure counts.
+    # Grant. On access denied for the path itself, take ownership for
+    # Administrators on that one path (never /r) and retry once. For a /T
+    # grant, entries deeper in the subtree that were denied get the same
+    # treatment one by one. Error lines left after that go to the log and
+    # into the failure counts.
     param(
         [string]$Path,
         [string[]]$Grants,
@@ -1010,10 +1083,16 @@ function Invoke-GrantWithRetry {
     )
     $res = Invoke-Icacls -Path $Path -Grants $Grants -Recurse:$Recurse -DriveLetter $DriveLetter
     if ($res.Failures -gt 0 -and $res.Denied) {
-        Assert-OnDrive -Path $Path -DriveLetter $DriveLetter
-        $t = Invoke-Native -FilePath (Get-SystemTool 'takeown.exe') -ArgumentList @('/a', '/f', (ConvertTo-LongPath $Path))
-        Write-Log ('takeown /a on {0} exit {1}' -f $Path, $t.ExitCode) -Level Detail -FileOnly
-        $res = Invoke-Icacls -Path $Path -Grants $Grants -Recurse:$Recurse -DriveLetter $DriveLetter
+        $denied = @(Get-IcaclsDeniedPaths $res.ErrorLines)
+        if ((-not $Recurse) -or $denied.Count -eq 0 -or ($denied -contains $Path)) {
+            Assert-OnDrive -Path $Path -DriveLetter $DriveLetter
+            $t = Invoke-Native -FilePath (Get-SystemTool 'takeown.exe') -ArgumentList @('/a', '/f', (ConvertTo-LongPath $Path))
+            Write-Log ('takeown /a on {0} exit {1}' -f $Path, $t.ExitCode) -Level Detail -FileOnly
+            $res = Invoke-Icacls -Path $Path -Grants $Grants -Recurse:$Recurse -DriveLetter $DriveLetter
+        }
+        if ($Recurse -and $res.Failures -gt 0 -and $res.Denied) {
+            $res = Repair-DeniedEntries -Result $res -Root $Path -Grants $Grants -DriveLetter $DriveLetter
+        }
     }
     foreach ($l in $res.ErrorLines) {
         Write-Log ('icacls: ' + $l) -Level Detail -FileOnly
@@ -1021,11 +1100,15 @@ function Invoke-GrantWithRetry {
     }
     if ($res.Failures -gt 0 -and -not $script:FirstFailure) {
         # The first failure goes on the console too, so a run with no log at
-        # hand (CI, a remote session) still shows what icacls said.
+        # hand (CI, a remote session) still shows what icacls said. icacls
+        # with /C exits 0 even when entries fail, so the exit code only
+        # appears when there is no message to show.
         $first = @($res.ErrorLines | Select-Object -First 1)
-        $text = '(no error text)'
-        if ($first.Count) { $text = $first[0] }
-        $script:FirstFailure = 'icacls exit {0} on {1}: {2}' -f $res.ExitCode, $Path, $text
+        if ($first.Count) {
+            $script:FirstFailure = $first[0]
+        } else {
+            $script:FirstFailure = 'icacls exit {0} on {1}, no error text' -f $res.ExitCode, $Path
+        }
     }
     return $res
 }
@@ -1065,24 +1148,61 @@ function Test-HasAllSids {
     return $true
 }
 
+function Test-RulesAllowList {
+    # True when the rules let one of Sids list this folder itself: an Allow
+    # ACE with List folder and Traverse that is not inherit-only, and no Deny
+    # ACE for any of DenySids that touches either right. Rules may carry the
+    # SID as an IdentityReference or as a plain string.
+    param([object[]]$Rules, [string[]]$Sids, [string[]]$DenySids)
+    $need = 0x21
+    $allowed = $false
+    foreach ($r in @($Rules)) {
+        if (-not $r) { continue }
+        $id = $r.IdentityReference
+        if ($id -isnot [string]) { $id = [string]$id.Value }
+        if (([int]$r.PropagationFlags -band 2) -ne 0) { continue }
+        $rights = [int]$r.FileSystemRights
+        if ([string]$r.AccessControlType -eq 'Deny') {
+            if (($DenySids -contains $id) -and (($rights -band $need) -ne 0)) { return $false }
+            continue
+        }
+        if (($Sids -contains $id) -and (($rights -band $need) -eq $need)) { $allowed = $true }
+    }
+    return $allowed
+}
+
+function Test-ListableByEveryUser {
+    # True when \Users already lets every interactive user list it. Then no
+    # grant is needed, and none is made: any ACL change on \Users makes
+    # Windows re-check inheritance under every profile, which took about 400
+    # s on a real 445 GB image.
+    param([string]$Path, [string[]]$TargetSids)
+    try {
+        $rules = (Get-Acl -LiteralPath $Path -ErrorAction Stop).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+    } catch {
+        return $false
+    }
+    return (Test-RulesAllowList -Rules @($rules) -Sids $script:EveryUserSids -DenySids (@($script:EveryUserSids) + @($TargetSids)))
+}
+
 function Get-DirectoryEntries {
     # Direct children of a folder. Listing a folder reads only its own
-    # entries, so this never follows a link. The \\?\ form is tried first so
-    # long names do not break the listing. $null when it cannot be listed.
+    # entries, so this never follows a link. $null when it cannot be listed.
+    # Windows PowerShell 5.1 rejects \\?\ paths here ("Illegal characters in
+    # path"), so a folder past LongPathAt usually cannot be listed. The caller
+    # then grants that folder alone, and its contents inherit.
     param([string]$Path)
     $plain = ConvertFrom-LongPath $Path
-    $forms = @('\\?\' + $plain)
-    if ($plain.Length -lt $script:LongPathAt) { $forms += $plain }
-    $err = ''
-    foreach ($f in $forms) {
-        try {
-            return , @(Get-ChildItem -LiteralPath $f -Force -ErrorAction Stop)
-        } catch {
-            $err = $_.Exception.Message
-        }
+    $form = $plain
+    if ($plain.Length -ge $script:LongPathAt) { $form = '\\?\' + $plain }
+    try {
+        return , @(Get-ChildItem -LiteralPath $form -Force -ErrorAction Stop)
+    } catch {
+        $why = $_.Exception.Message
+        if ($form -ne $plain) { $why = 'path too long to list here; the folder is granted and its contents inherit (' + $why + ')' }
+        Write-Log ('Cannot list {0}: {1}' -f $plain, $why) -Level Detail -FileOnly
+        return $null
     }
-    Write-Log ('Cannot list {0}: {1}' -f $plain, $err) -Level Detail -FileOnly
-    return $null
 }
 
 function Get-ReparseTag {
@@ -1327,7 +1447,11 @@ function Invoke-PermissionPass {
         $totalFailures++
     } else {
         Write-Log 'Perms  : unlocking profile folders (first mount for this user may take a moment)...' -Level Info
-        if (-not (Test-HasAllSids -Path $usersPath -Sids $sids -Access 'RX')) {
+        if (Test-HasAllSids -Path $usersPath -Sids $sids -Access 'RX') {
+            Write-Log 'Perms  : \Users already lists for this user.' -Level Detail
+        } elseif (Test-ListableByEveryUser -Path $usersPath -TargetSids $sids) {
+            Write-Log 'Perms  : \Users already lists for every user, no grant needed.' -Level Detail
+        } else {
             $res = Invoke-GrantWithRetry -Path $usersPath -Grants $listGrants -DriveLetter $DriveLetter
             $totalFailures += $res.Failures
         }

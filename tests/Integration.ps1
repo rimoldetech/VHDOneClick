@@ -118,6 +118,16 @@ function Test-HasSid {
     return ((Get-SidRights -Path $Path -SidValue $SidValue) -ne 0)
 }
 
+function Test-ListableByAll {
+    # Whether a group every user is in already lists this folder.
+    param([string]$Path)
+    $everyone = @('S-1-1-0', 'S-1-5-11', 'S-1-5-4', 'S-1-5-32-545')
+    foreach ($r in (Get-Acl -LiteralPath $Path).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($r.AccessControlType -eq 'Allow' -and $everyone -contains $r.IdentityReference.Value -and (([int]$r.FileSystemRights -band 0x21) -eq 0x21)) { return $true }
+    }
+    return $false
+}
+
 function Get-DiffLetter {
     param([string]$DiffPath)
     $di = Get-DiskImage -ImagePath $DiffPath
@@ -182,6 +192,8 @@ try {
     Set-Content -LiteralPath "$R\Users\test\Documents\doc.txt" -Value 'doc'
     Set-Content -LiteralPath "$R\Users\test\Private\Deeper\secret.txt" -Value 'secret'
     Set-Content -LiteralPath "$R\Users\test\Locked\locked.txt" -Value 'locked'
+    $null = New-Item -ItemType Directory -Path "$R\Users\test\Documents\Deny" -Force
+    Set-Content -LiteralPath "$R\Users\test\Documents\Deny\locked.dat" -Value 'hive'
 
     # Like a real image: explicit, protected profile root, plus protected subfolders.
     & icacls.exe "$R\Users\test" /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
@@ -192,6 +204,12 @@ try {
     # takeown fallback to get in.
     & icacls.exe "$R\Users\test\Locked" /setowner '*S-1-5-18' | Out-Null
     & icacls.exe "$R\Users\test\Locked" /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' | Out-Null
+
+    # A file deep in an ordinary folder that shuts out Administrators, like
+    # the app registry hives under AppData\Local\Packages. icacls /T reports
+    # it as denied; the tool has to take ownership of that one file.
+    & icacls.exe "$R\Users\test\Documents\Deny\locked.dat" /setowner '*S-1-5-18' | Out-Null
+    & icacls.exe "$R\Users\test\Documents\Deny\locked.dat" /inheritance:r /grant:r '*S-1-5-18:F' | Out-Null
 
     # A protected folder whose contents run past MAX_PATH. Built through
     # subst, since the full path is too long to create directly.
@@ -242,7 +260,8 @@ try {
     $X = (Get-DiffLetter $diff) + ':'
     Assert-True ($X.Length -eq 2) ('diff has a drive letter ({0})' -f $X)
 
-    Assert-True (Test-HasSid "$X\Users" $testSid) 'ACE on \Users'
+    # The tool only grants on \Users when no group every user is in can list it.
+    Assert-True ((Test-HasSid "$X\Users" $testSid) -or (Test-ListableByAll "$X\Users")) 'test user can list \Users'
     Assert-True (Test-HasSid "$X\Users\test" $testSid) 'ACE on profile root'
     Assert-True (Test-HasSid "$X\Users\test\Documents" $testSid) 'ACE inherited by Documents'
     Assert-True (Test-HasSid "$X\Users\test\Documents\doc.txt" $testSid) 'ACE inherited by a file'
@@ -279,6 +298,7 @@ try {
     $q = Use-Subst "$X\Users\test\Documents\LongTop"
     Assert-True (Test-HasSid "$q\$longRel" $testSid) 'ACE on a folder past MAX_PATH after -Deep'
     Assert-True (Test-HasSid "$q\$longRel\deep.txt" $testSid) 'ACE on a file past MAX_PATH after -Deep'
+    Assert-True (Test-HasSid "$X\Users\test\Documents\Deny\locked.dat" $testSid) 'ACE on a SYSTEM-only file deep in a /T subtree after -Deep (targeted takeown)'
     Remove-Subst $q
 
     # Toggle: no arguments unmounts.

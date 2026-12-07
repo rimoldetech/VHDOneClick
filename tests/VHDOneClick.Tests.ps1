@@ -231,6 +231,33 @@ Describe 'Release notes' {
     It 'picks the previous stable tag for a stable release' {
         Get-PreviousTag -SortedTags @('v2.0.0', 'v2.0.0-rc2', 'v2.0.0-rc1', 'v1.2.0', 'v1.1.0') -Current 'v2.0.0' | Should -Be 'v1.2.0'
     }
+    It 'treats any suffix as a pre-release' {
+        Test-PreReleaseTag 'v2.1.0-alpha1' | Should -BeTrue
+        Test-PreReleaseTag 'v2.1.0-pre' | Should -BeTrue
+        Test-PreReleaseTag 'v2.1.0' | Should -BeFalse
+    }
+    It 'puts generated notes between markers and replaces only that block on a rerun' {
+        $first = Merge-ReleaseNotes -Existing 'Hand-written intro.' -Generated 'Generated one'
+        $first | Should -Match 'Hand-written intro\.'
+        $first | Should -Match ([regex]::Escape('<!-- auto-notes:start -->'))
+        $second = Merge-ReleaseNotes -Existing $first -Generated 'Generated two'
+        $second | Should -Match 'Hand-written intro\.'
+        $second | Should -Match 'Generated two'
+        $second | Should -Not -Match 'Generated one'
+        ([regex]::Matches($second, 'auto-notes:start')).Count | Should -Be 1
+        Merge-ReleaseNotes -Existing '' -Generated 'Only' | Should -Match 'Only'
+    }
+    It 'summarizes only the changes.md entries this release adds' {
+        $cur = "# Changes`n`n2026.12.06 - Bug fixes`n`n* b`n`n2026.12.02 - Big one`n`n* a`n`n2026.04.27 - Initial`n`n* old"
+        $prev = "# Changes`n`n2026.04.27 - Initial`n`n* old"
+        $n = Get-NewChangeEntries -Current $cur -Previous $prev
+        $n | Should -Match 'Bug fixes'
+        $n | Should -Match 'Big one'
+        $n | Should -Not -Match 'Initial'
+        $byDate = Get-NewChangeEntries -Current $cur -Previous '' -PreviousDate '2026.04.27'
+        $byDate | Should -Match 'Big one'
+        $byDate | Should -Not -Match 'Initial'
+    }
     It 'lets a pre-release compare against the previous pre-release' {
         Get-PreviousTag -SortedTags @('v2.0.0-rc2', 'v2.0.0-rc1', 'v1.2.0') -Current 'v2.0.0-rc2' | Should -Be 'v2.0.0-rc1'
     }
@@ -397,5 +424,64 @@ Describe 'Safe tree grant' {
         Should -Invoke Invoke-GrantWithRetry -Times 1 -Exactly -ParameterFilter { $Path -eq "$root\mixed" -and -not $Recurse }
         Should -Invoke Invoke-GrantWithRetry -Times 1 -Exactly -ParameterFilter { $Path -eq $root -and -not $Recurse }
         Should -Invoke Invoke-GrantWithRetry -Times 1 -Exactly -ParameterFilter { $Path -eq "$root\mixed\file.txt" -and -not $Recurse }
+    }
+}
+
+Describe 'Access denied inside a /T grant' {
+    It 'reads denied paths out of icacls error lines' {
+        $lines = @(
+            'G:\Users\p\AppData\Local\Packages\x\Cache\a.dat: Access is denied.',
+            'G:\Users\p\b: The system cannot find the path specified.',
+            '\\?\G:\Users\p\long\c.dat: Access is denied.',
+            'G:\Users\p\AppData\Local\Packages\x\Cache\a.dat: Access is denied.'
+        )
+        $d = @(Get-IcaclsDeniedPaths $lines)
+        $d.Count | Should -Be 2
+        $d[0] | Should -Be 'G:\Users\p\AppData\Local\Packages\x\Cache\a.dat'
+        $d[1] | Should -Be 'G:\Users\p\long\c.dat'
+    }
+    It 'drops inheritance flags for a file' {
+        Get-FileGrants @('*S-1-5-21-1-2-3-1001:(OI)(CI)F') | Should -Be @('*S-1-5-21-1-2-3-1001:F')
+    }
+    It 'takes ownership of each denied entry, not the subtree root' {
+        Mock Invoke-Icacls {
+            if ($Recurse) {
+                [pscustomobject]@{ Path = $Path; ExitCode = 0; Failures = 2; Denied = $true
+                    ErrorLines = @('G:\Users\p\sub\a.dat: Access is denied.', 'G:\Users\p\sub\b.dat: Access is denied.') }
+            } elseif ($Path -like '*b.dat') {
+                [pscustomobject]@{ Path = $Path; ExitCode = 0; Failures = 1; Denied = $true; ErrorLines = @('G:\Users\p\sub\b.dat: Access is denied.') }
+            } else {
+                [pscustomobject]@{ Path = $Path; ExitCode = 0; Failures = 0; Denied = $false; ErrorLines = @() }
+            }
+        }
+        Mock Invoke-Native { [pscustomobject]@{ ExitCode = 0; Output = @() } }
+        Mock Get-Item { [pscustomobject]@{ PSIsContainer = $false; Attributes = [IO.FileAttributes]::Archive; FullName = $LiteralPath } }
+        $script:FailureStats = @{ AccessDenied = 0; NotFound = 0; Other = 0 }
+        $script:FirstFailure = ''
+        $r = Invoke-GrantWithRetry -Path 'G:\Users\p\sub' -Grants @('*S-1-5-32-545:(OI)(CI)RX') -Recurse -DriveLetter 'G'
+        $r.Failures | Should -Be 1
+        @($r.ErrorLines).Count | Should -Be 1
+        $r.ErrorLines[0] | Should -Match 'b\.dat'
+        Should -Invoke Invoke-Native -Times 0 -Exactly -ParameterFilter { $ArgumentList -contains 'G:\Users\p\sub' }
+        Should -Invoke Invoke-Native -Times 1 -Exactly -ParameterFilter { $ArgumentList -contains 'G:\Users\p\sub\a.dat' }
+        Should -Invoke Invoke-Icacls -Times 1 -Exactly -ParameterFilter { $Path -eq 'G:\Users\p\sub\a.dat' -and -not $Recurse -and $Grants[0] -eq '*S-1-5-32-545:RX' }
+        $script:FirstFailure | Should -Be 'G:\Users\p\sub\b.dat: Access is denied.'
+    }
+}
+
+Describe '\Users already listable' {
+    It 'needs an Allow ACE with list and traverse for a group every user is in' {
+        $users = [pscustomobject]@{ IdentityReference = 'S-1-5-32-545'; AccessControlType = 'Allow'; FileSystemRights = 0x1200A9; PropagationFlags = 0 }
+        Test-RulesAllowList -Rules @($users) -Sids $script:EveryUserSids -DenySids $script:EveryUserSids | Should -BeTrue
+    }
+    It 'ignores inherit-only ACEs and other SIDs' {
+        $inheritOnly = [pscustomobject]@{ IdentityReference = 'S-1-5-32-545'; AccessControlType = 'Allow'; FileSystemRights = 0x1200A9; PropagationFlags = 2 }
+        $admins = [pscustomobject]@{ IdentityReference = 'S-1-5-32-544'; AccessControlType = 'Allow'; FileSystemRights = 0x1F01FF; PropagationFlags = 0 }
+        Test-RulesAllowList -Rules @($inheritOnly, $admins) -Sids $script:EveryUserSids -DenySids $script:EveryUserSids | Should -BeFalse
+    }
+    It 'gives up on any Deny ACE for the user or those groups' {
+        $users = [pscustomobject]@{ IdentityReference = 'S-1-1-0'; AccessControlType = 'Allow'; FileSystemRights = 0x1200A9; PropagationFlags = 0 }
+        $deny = [pscustomobject]@{ IdentityReference = 'S-1-5-21-1-2-3-1001'; AccessControlType = 'Deny'; FileSystemRights = 0x1; PropagationFlags = 0 }
+        Test-RulesAllowList -Rules @($users, $deny) -Sids $script:EveryUserSids -DenySids (@($script:EveryUserSids) + 'S-1-5-21-1-2-3-1001') | Should -BeFalse
     }
 }

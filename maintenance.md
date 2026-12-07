@@ -57,18 +57,21 @@ Check the SignPath token has not expired. A failed signing step fails the releas
 
 ## 5. Repo settings that live outside the files
 
-- Tag protection: Settings > Rules > Rulesets, new tag ruleset targeting `v*`, restrict creation, update and deletion to maintainers. Anyone who can push a `v*` tag can publish a release.
+- Tag protection: Settings > Rules > Rulesets, new tag ruleset targeting `v*`, restrict creation, update and deletion to maintainers. The Release workflow only runs by hand, which needs write access, but it builds whatever the tag points at, so the tag is what to protect.
 - MFA on the GitHub account, since SignPath requires it.
 
 ## 6. Cutting a release
 
-1. Add an entry to `changes.md`.
-2. Commit with a conventional prefix where it fits (`fix:`, `security:`, `feat:`, `perf:`). Those become headings in the release notes. Anything else lands under Other. `docs:`, `ci:` and `chore:` are left out unless they are all there is.
-3. Tag and push: `git tag v2.0.1` then `git push origin v2.0.1`. Or create the tag in the GitHub web UI under Releases > Draft a new release > Choose a tag, then cancel the draft, since the workflow makes the release.
-4. Any tag with a suffix (`-rc1`, `-beta2`, `-alpha1`) becomes a pre-release.
-5. Watch the Release run. When it finishes, scan `VHDOneClick.exe` on VirusTotal and add the result link to the release description.
-6. If Defender flags it, submit it at Microsoft's security intelligence submission portal as a false positive and note that in the release.
+1. Add an entry to `changes.md` and push it to `main`. The release notes quote every `changes.md` entry added since the previous tag, read from the tag itself.
+2. Commit with a conventional prefix where it fits (`fix:`, `security:`, `feat:`, `perf:`). Those become headings in the commit list. Anything else lands under Other. `docs:`, `ci:` and `chore:` are left out unless they are all there is.
+3. Releases > Draft a new release > Choose a tag > type a new one, such as `v2.0.1`, targeting `main` > write anything you want at the top of the description > Publish release. Publish, do not save as a draft: GitHub only creates the tag when the release is published.
+4. Actions > Release > Run workflow > under "Use workflow from" pick Tags > `v2.0.1` > Run workflow. Run from a branch, or on a tag with no release, it stops and says so.
+5. It tests, builds the exe and stamps the `.ps1` with that version, signs when SignPath is set up, attests, and attaches `VHDOneClick.exe`, `VHDOneClick-Main.ps1`, `VHDOneClick-Entrypoint.bat`, `VHDOneClick-scripts.zip` and `SHA256SUMS.txt` to the release. The generated notes go between two `auto-notes` markers below what you wrote.
+6. Any tag with a suffix (`-rc1`, `-beta2`, `-alpha1`) gets marked pre-release. A plain version keeps whatever you ticked on the Releases page.
+7. Failed, or need to rebuild? Fix the problem, move the tag if the fix is in code (delete the tag and release, then start again at step 3), or just rerun step 4. A rerun replaces the files and the generated block and leaves your text alone.
+8. When it finishes, scan `VHDOneClick.exe` on VirusTotal and add the result link to the release description, outside the markers.
+9. If Defender flags it, submit it at Microsoft's security intelligence submission portal as a false positive and note that in the release.
 
 ## 7. If the hosted runner cannot mount VHDX
 
-The integration step, in both `ci.yml` and `release.yml`, will fail on mount. Set the repository variable `SKIP_INTEGRATION` to `true`, and run `tests\Integration.ps1` on a local Windows VM before each tag instead, once with `-Exe` and once with `-Script out\VHDOneClick-Main.ps1`. DO NOT skip it without running it somewhere, since it is the only automated check that host ACLs survive the junction cases.
+The integration step, in both `ci.yml` and `release.yml`, will fail on mount. Set the repository variable `SKIP_INTEGRATION` to `true`, and run `tests\Integration.ps1` on a local Windows VM before each release instead, once with `-Exe` and once with `-Script out\VHDOneClick-Main.ps1`. DO NOT skip it without running it somewhere, since it is the only automated check that host ACLs survive the junction cases.

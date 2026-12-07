@@ -1,7 +1,18 @@
 name: Release
 
-# Push a tag like v2.0.0 (or v2.1.0-rc1 for a pre-release) to build, test,
-# sign when SignPath is configured, attest, and publish a GitHub release.
+# Release flow:
+#   1. Releases > Draft a new release > create a new tag (e.g. v2.0.0, or
+#      v2.1.0-rc1 for a pre-release) > Publish release. The tag only exists
+#      once the release is published, so a draft is not enough.
+#   2. Actions > Release > Run workflow > pick that tag under "Use workflow
+#      from" > Run workflow.
+# The workflow tests the tag, builds the exe and the stamped scripts from it,
+# signs when SignPath is configured, attests, and attaches the files and
+# generated notes to that existing release. Rerunning on the same tag
+# replaces the files and the generated notes block; text typed into the
+# release by hand is kept.
+#
+# Deliberately no push or tag triggers: releases only happen when run by hand.
 #
 # Optional settings (Settings > Secrets and variables > Actions):
 #   secret   SIGNPATH_API_TOKEN
@@ -11,8 +22,7 @@ name: Release
 #   variable SKIP_INTEGRATION = true      only if hosted runners cannot mount VHDX
 
 on:
-  push:
-    tags: ['v*.*.*']
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -34,10 +44,22 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Checkout already uses the tag. This makes a mismatch loud.
-      - name: Check HEAD is the tag
+      - name: Check tag and release
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_TYPE: ${{ github.ref_type }}
         run: |
+          if ($env:REF_TYPE -ne 'tag') {
+            Write-Output "::error::This run is on the branch '$env:TAG', not a tag. Create and publish the release with its tag on the Releases page, then pick the tag under 'Use workflow from'."
+            exit 1
+          }
+          & gh release view $env:TAG --repo $env:GITHUB_REPOSITORY --json tagName | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            Write-Output "::error::No published release exists for tag $env:TAG. Create and publish it on the Releases page first, then run this again."
+            exit 1
+          }
+          # Checkout already uses the tag. This makes a mismatch loud.
           $head = (git rev-parse HEAD).Trim()
           $tagged = (git rev-parse "$env:TAG^{commit}").Trim()
           if ($head -ne $tagged) { throw "HEAD $head is not $env:TAG ($tagged)" }
@@ -163,23 +185,29 @@ jobs:
             out/VHDOneClick-Entrypoint.bat
             out/VHDOneClick-scripts.zip
 
-      - name: Release notes
-        shell: pwsh
-        run: |
-          $signedArg = @()
-          if ('${{ steps.signed.outputs.signed }}' -eq 'true') { $signedArg = @('-Signed') }
-          ./tools/New-ReleaseNotes.ps1 -Tag $env:TAG -OutFile release-notes.md -HashFile out/SHA256SUMS.txt @signedArg
-          Get-Content release-notes.md
-
-      - name: Publish release
+      # --clobber, so a rerun on the same tag replaces the files.
+      - name: Upload files
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $releaseArgs = @('release', 'create', $env:TAG,
-            'out/VHDOneClick.exe', 'out/VHDOneClick-Main.ps1', 'out/VHDOneClick-Entrypoint.bat',
-            'out/VHDOneClick-scripts.zip', 'out/SHA256SUMS.txt',
-            '--title', "VHDOneClick $env:TAG", '--notes-file', 'release-notes.md', '--verify-tag')
-          if ('${{ steps.ver.outputs.prerelease }}' -eq 'true') { $releaseArgs += '--prerelease' }
-          & gh @releaseArgs
-          if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
+          & gh release upload $env:TAG out/VHDOneClick.exe out/VHDOneClick-Main.ps1 out/VHDOneClick-Entrypoint.bat out/VHDOneClick-scripts.zip out/SHA256SUMS.txt --clobber --repo $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed' }
+
+      - name: Release notes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $body = & gh release view $env:TAG --repo $env:GITHUB_REPOSITORY --json body --jq .body
+          if ($LASTEXITCODE -ne 0) { throw 'gh release view failed' }
+          [IO.File]::WriteAllText((Join-Path $PWD 'existing.md'), (($body -join "`n") + "`n"))
+          $signedArg = @()
+          if ('${{ steps.signed.outputs.signed }}' -eq 'true') { $signedArg = @('-Signed') }
+          ./tools/New-ReleaseNotes.ps1 -Tag $env:TAG -OutFile body.md -HashFile out/SHA256SUMS.txt -ExistingFile existing.md @signedArg
+          $editArgs = @('release', 'edit', $env:TAG, '--repo', $env:GITHUB_REPOSITORY, '--notes-file', 'body.md')
+          # A suffix means pre-release. Otherwise the checkbox stays as set on the Releases page.
+          if ('${{ steps.ver.outputs.prerelease }}' -eq 'true') { $editArgs += '--prerelease' }
+          & gh @editArgs
+          if ($LASTEXITCODE -ne 0) { throw 'gh release edit failed' }
+          Get-Content body.md | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY

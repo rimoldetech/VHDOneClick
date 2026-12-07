@@ -1,5 +1,17 @@
 # Changes
 
+2026.12.06 - Performance / Bug fixes / Release workflow
+
+* \Users is left alone when a group every user is in (Everyone, Authenticated Users, INTERACTIVE, BUILTIN\Users) can already list it. Any ACL change on \Users makes Windows re-check inheritance under every profile, which cost about 400 s on a 445 GB image
+* An access-denied entry deep inside a recursive grant gets takeown and a grant on that entry alone, up to 500 per subtree. Before, the tool took ownership of the subtree root and reran the whole grant, which never reached the entry, so those failures came back on every retry
+* Folders are listed with plain paths, and only folders past 240 characters try the `\\?\` form. Windows PowerShell 5.1 rejects `\\?\` in Get-ChildItem, so every folder used to throw once before the plain retry; a long folder now logs why it was granted without being listed
+* The "First" failure line shows icacls' own message without "exit 0", which icacls returns with /C even when entries fail
+* Releases are made on GitHub: create and publish the release with its tag on the Releases page, then run the Release workflow by hand on that tag. It builds from the tag, attaches the exe, the stamped .ps1, the .bat, the zip and SHA256SUMS.txt with --clobber, and merges generated notes between markers into the release body, keeping hand-written text. Reruns replace the files and the generated block
+* Release notes quote every changes.md entry added since the previous tag. Any version suffix counts as a pre-release in the notes too
+* Integration test: \Users check accepts an existing every-user ACE, and a SYSTEM-only file deep in a /T subtree must get its ACE after -Deep
+
+Reasons for changes: a CI-built exe against a real image showed 400 s spent re-propagating \Users, 5 failures that retries could never fix, and a listing error on every folder. Releases now follow the same run-by-hand flow as my other projects.
+
 2026.12.06 - Bug fixes
 
 * -Sid with a SID this machine cannot resolve now stops before mounting with a plain message. icacls refuses such SIDs ("No mapping between account names and security IDs was done"), which used to fail every grant after the image was already mounted

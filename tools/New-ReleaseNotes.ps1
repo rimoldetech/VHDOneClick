@@ -1,19 +1,81 @@
-# Builds release notes from git history since the previous tag.
+# Builds release notes from git history since the previous tag, and merges
+# them into a release body someone may already have written by hand.
 # Used by .github/workflows/release.yml. Run from the repo root.
 #
-#   pwsh tools/New-ReleaseNotes.ps1 -Tag v2.0.0 -OutFile notes.md [-Signed] [-HashFile SHA256SUMS.txt]
+#   pwsh tools/New-ReleaseNotes.ps1 -Tag v2.0.0 -OutFile notes.md [-Signed] [-HashFile SHA256SUMS.txt] [-ExistingFile body.md]
+#
+# The generated part sits between two HTML comment markers. With
+# -ExistingFile, the output is that body with its old generated block
+# replaced, or with the block added at the end. Rerunning the release
+# workflow on the same tag therefore replaces the notes instead of stacking
+# copies, and anything typed into the release by hand stays.
 
 param(
     [string]$Tag,
     [string]$OutFile = 'release-notes.md',
     [string]$Repository = $(if ($env:GITHUB_REPOSITORY) { $env:GITHUB_REPOSITORY } else { 'rimoldetech/VHDOneClick' }),
     [switch]$Signed,
-    [string]$HashFile
+    [string]$HashFile,
+    [string]$ExistingFile
 )
 
+$script:NotesStart = '<!-- auto-notes:start -->'
+$script:NotesEnd = '<!-- auto-notes:end -->'
+
 function Test-PreReleaseTag {
+    # Any suffix after X.Y.Z (-rc1, -beta2, -alpha1, -pre) is a pre-release.
     param([string]$Name)
-    return ($Name -match '-(rc|beta|alpha)')
+    return ($Name -match '^v?\d+\.\d+\.\d+-')
+}
+
+function Split-ChangeEntries {
+    # changes.md as a list of entries, each starting at a "YYYY.MM.DD" line.
+    param([string]$Text)
+    $entries = New-Object System.Collections.Generic.List[object]
+    $cur = $null
+    foreach ($line in ($Text -split "`r?`n")) {
+        if ($line -match '^(?<d>\d{4}\.\d{2}\.\d{2})\b') {
+            if ($cur) { $entries.Add($cur) }
+            $cur = [pscustomobject]@{ Heading = $line.Trim(); Date = $Matches['d']; Lines = New-Object System.Collections.Generic.List[string] }
+        }
+        if ($cur) { $cur.Lines.Add($line) }
+    }
+    if ($cur) { $entries.Add($cur) }
+    return , $entries
+}
+
+function Get-NewChangeEntries {
+    # The changes.md entries this release adds: those whose heading line is
+    # not in the previous tag's changes.md. When the previous tag has no
+    # changes.md, those dated after PreviousDate (YYYY.MM.DD).
+    param([string]$Current, [string]$Previous, [string]$PreviousDate)
+    $cur = Split-ChangeEntries $Current
+    $keep = @()
+    if ($Previous) {
+        $old = @((Split-ChangeEntries $Previous) | ForEach-Object { $_.Heading })
+        $keep = @($cur | Where-Object { $old -notcontains $_.Heading })
+    } elseif ($PreviousDate) {
+        $keep = @($cur | Where-Object { [string]::CompareOrdinal($_.Date, $PreviousDate) -gt 0 })
+    } else {
+        $keep = @($cur | Select-Object -First 1)
+    }
+    return ((@($keep | ForEach-Object { ($_.Lines -join "`n").TrimEnd() }) -join "`n`n").Trim())
+}
+
+function Merge-ReleaseNotes {
+    # Existing body with its generated block replaced by Generated, or with
+    # Generated added at the end when it has none.
+    param([string]$Existing, [string]$Generated)
+    $block = $script:NotesStart + "`n" + $Generated.Trim() + "`n" + $script:NotesEnd
+    if (-not $Existing -or -not $Existing.Trim()) { return ($block + "`n") }
+    $s = $Existing.IndexOf($script:NotesStart)
+    $e = $Existing.IndexOf($script:NotesEnd)
+    if ($s -ge 0 -and $e -gt $s) {
+        $before = $Existing.Substring(0, $s)
+        $after = $Existing.Substring($e + $script:NotesEnd.Length)
+        return ($before + $block + $after)
+    }
+    return ($Existing.TrimEnd() + "`n`n" + $block + "`n")
 }
 
 function Get-PreviousTag {
@@ -63,7 +125,8 @@ function ConvertTo-ReleaseNotes {
         [string]$PreviousTag,
         [string]$Repository,
         [bool]$Signed,
-        [string[]]$HashLines
+        [string[]]$HashLines,
+        [string]$Summary
     )
     $order = @('Security', 'Fixes', 'Features', 'Performance', 'Other')
     $groups = @{}
@@ -85,6 +148,14 @@ function ConvertTo-ReleaseNotes {
         [void]$sb.AppendLine('First release. Changes cover the full history.')
     }
     [void]$sb.AppendLine()
+    if ($Summary) {
+        [void]$sb.AppendLine('### Summary (changes.md)')
+        [void]$sb.AppendLine()
+        [void]$sb.AppendLine($Summary)
+        [void]$sb.AppendLine()
+        [void]$sb.AppendLine('### Commits')
+        [void]$sb.AppendLine()
+    }
     foreach ($h in $order) {
         if (-not $groups.ContainsKey($h)) { continue }
         [void]$sb.AppendLine("### $h")
@@ -131,7 +202,26 @@ function Invoke-ReleaseNotes {
     })
     $hashLines = @()
     if ($HashFile -and (Test-Path -LiteralPath $HashFile)) { $hashLines = @(Get-Content -LiteralPath $HashFile) }
-    $notes = ConvertTo-ReleaseNotes -Commits $commits -Tag $Tag -PreviousTag $prev -Repository $Repository -Signed ([bool]$Signed) -HashLines $hashLines
+
+    # changes.md entries added since the previous tag, read from the tags
+    # themselves, not the working tree.
+    $curText = (@(& git show "$($Tag):changes.md" 2>$null) -join "`n")
+    $prevText = ''
+    $prevDate = ''
+    if ($prev) {
+        $prevText = (@(& git show "$($prev):changes.md" 2>$null) -join "`n")
+        $prevDate = (& git log -1 --format=%cd --date=format:%Y.%m.%d $prev 2>$null)
+    }
+    $global:LASTEXITCODE = 0
+    $summary = ''
+    if ($curText) { $summary = Get-NewChangeEntries -Current $curText -Previous $prevText -PreviousDate $prevDate }
+
+    $notes = ConvertTo-ReleaseNotes -Commits $commits -Tag $Tag -PreviousTag $prev -Repository $Repository -Signed ([bool]$Signed) -HashLines $hashLines -Summary $summary
+    if ($ExistingFile) {
+        $existing = ''
+        if (Test-Path -LiteralPath $ExistingFile) { $existing = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $ExistingFile).Path) }
+        $notes = Merge-ReleaseNotes -Existing $existing -Generated $notes
+    }
     [IO.File]::WriteAllText($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutFile), $notes)
     Write-Output ("Previous tag: " + $(if ($prev) { $prev } else { '(none)' }))
     Write-Output ("Commits: " + $commits.Count)
