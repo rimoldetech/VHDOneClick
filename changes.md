@@ -1,5 +1,26 @@
 # Changes
 
+2026.12.02 - Security patches / Backend overhaul / UX fixes
+
+* Recursive grants no longer give icacls /T a folder the tool has not listed first. /T walked into junctions despite /L and changed ACLs on the host drive. Clean subtrees still go to /T in one call; folders holding a link, a path near 260 characters or an unlistable folder get walked one entry at a time
+* A folder entry counts as a link when its reparse tag is a name surrogate (junctions, directory symlinks, volume mount points, WSL links), read with fsutil. Unreadable tags count as links. OneDrive placeholder folders get walked. File symlinks are granted with /L, which changes the link and never its target
+* -Deep uses the same safe walk, one profile at a time, and gets the takeown fallback on access denied. The four parallel icacls processes, their temp files and the "Argument types do not match" crash (a Windows PowerShell 5.1 bug with @() on a generic List) are gone
+* Paths at 240 characters or more go through the `\\?\` prefix for listing, Get-Acl, icacls, takeown and fsutil. The path guard is now a string check that works past MAX_PATH and refuses . and .. segments
+* \Users gets a non-inheritable RX grant instead of an inheritable one
+* Profile roots, \Users and repaired folders are only granted when the ACE (at the requested level) is missing, so a retry after failures costs a walk instead of a full propagation
+* Failure summary split by cause: access denied, not found or path too long, other
+* -Deep, -Access, -GrantAllUsers and -Sid no longer unmount a mounted image; they re-run the pass like -Mount
+* Lowering -Access on an existing diff stops with "This diff already grants F. Run with -Reset to apply RX." instead of silently keeping the higher level
+* Unexpected errors log the exception type, position and full .NET stack
+* No "Diff kept" message during -Reset; the failure warning says to run with -Mount
+* Comment-based help, so -? documents every parameter
+* Releases include VHDOneClick-Main.ps1 (stamped) and VHDOneClick-Entrypoint.bat built from the release tag, with hashes and provenance. The release checks HEAD is the tag commit, smoke-tests the .ps1, and checks the .bat matches the tagged file
+* CI: hygiene check filters by extension, exits 0 on success, matches its build/out/.git exclusion below the repo root and fails on zero files. The integration test runs on every push, and on release against both the exe and the stamped .ps1
+* Integration test adds a directory symlink, a file symlink and a volume mount point aimed at the host, a SYSTEM-only folder, a protected folder past MAX_PATH, the -Deep path, flags on a mounted image, and the access downgrade guard
+* Release workflow: any version suffix marks a pre-release; the SignPath token is read by one config step instead of sitting in the job environment
+
+Reasons for changes: a -Deep run against a real backup crashed. Once fixed, its log showed icacls following the image's junctions into the host's C:\Users\Default, so the junction claim in the 2026.11.11 entry was wrong for recursive grants. The rest came out of the same review.
+
 2026.11.11 - Backend overhaul / Security patches
 
 * Permission pass now grants the interactive user's SID (owner of explorer.exe in the session) on each profile root, instead of re-granting BUILTIN\Administrators, which Explorer cannot use while non-elevated

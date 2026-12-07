@@ -258,3 +258,144 @@ Describe 'Release notes' {
         $n | Should -Match 'unsigned'
     }
 }
+
+Describe 'Long paths' {
+    It 'prefixes only long local paths' {
+        ConvertTo-LongPath 'G:\Users\pawna' | Should -Be 'G:\Users\pawna'
+        $long = 'G:\' + ('a' * 250)
+        ConvertTo-LongPath $long | Should -Be ('\\?\' + $long)
+        ConvertTo-LongPath ('\\?\' + $long) | Should -Be ('\\?\' + $long)
+        ConvertTo-LongPath '\\server\share' | Should -Be '\\server\share'
+    }
+    It 'strips the prefix, but not from UNC' {
+        ConvertFrom-LongPath '\\?\G:\Users' | Should -Be 'G:\Users'
+        ConvertFrom-LongPath '\\?\UNC\srv\share' | Should -Be '\\?\UNC\srv\share'
+        ConvertFrom-LongPath 'G:\Users' | Should -Be 'G:\Users'
+    }
+    It 'path guard understands the prefix and long paths' {
+        Test-PathOnDrive '\\?\G:\Users\x' 'G' | Should -BeTrue
+        Test-PathOnDrive ('G:\' + ('a' * 300)) 'G' | Should -BeTrue
+        Test-PathOnDrive '\\?\UNC\server\share' 'G' | Should -BeFalse
+        Test-PathOnDrive 'G:\Users\..\..\x' 'G' | Should -BeFalse
+        Test-PathOnDrive 'G:/Users' 'G' | Should -BeFalse
+    }
+}
+
+Describe 'Reparse tags' {
+    It 'treats name surrogates as links' {
+        Test-NameSurrogateTag 0xA0000003 | Should -BeTrue    # junction and volume mount point
+        Test-NameSurrogateTag 0xA000000C | Should -BeTrue    # symlink
+        Test-NameSurrogateTag 0xA000001D | Should -BeTrue    # WSL symlink
+    }
+    It 'treats cloud placeholders and app aliases as real entries' {
+        Test-NameSurrogateTag 0x9000001A | Should -BeFalse   # OneDrive placeholder folder
+        Test-NameSurrogateTag 0x8000001B | Should -BeFalse   # app execution alias
+    }
+    It 'reads the tag from fsutil output' {
+        $out = @('Reparse Tag Value : 0xa0000003', 'Tag value: Microsoft', 'Tag value: Name Surrogate')
+        ConvertFrom-FsutilReparseOutput $out | Should -Be 2684354563
+        ConvertFrom-FsutilReparseOutput @('Error:  The file or directory is not a reparse point.') | Should -BeNullOrEmpty
+    }
+    It 'does not run fsutil for files or plain folders' {
+        Mock Get-ReparseTag { throw 'fsutil must not run' }
+        $file = [pscustomobject]@{ PSIsContainer = $false; Attributes = [IO.FileAttributes]::ReparsePoint; FullName = 'G:\x.txt' }
+        $dir = [pscustomobject]@{ PSIsContainer = $true; Attributes = [IO.FileAttributes]::Directory; FullName = 'G:\d' }
+        Test-IsLinkEntry $file | Should -BeFalse
+        Test-IsLinkEntry $dir | Should -BeFalse
+    }
+    It 'counts a folder reparse point with an unreadable tag as a link' {
+        Mock Get-ReparseTag { $null }
+        $dir = [pscustomobject]@{ PSIsContainer = $true; Attributes = [IO.FileAttributes]'Directory, ReparsePoint'; FullName = 'G:\d' }
+        Test-IsLinkEntry $dir | Should -BeTrue
+    }
+}
+
+Describe 'Access levels' {
+    It 'ranks F over M over RX' {
+        Compare-AccessLevel 'F' 'RX' | Should -BeGreaterThan 0
+        Compare-AccessLevel 'M' 'F' | Should -BeLessThan 0
+        Compare-AccessLevel 'RX' 'RX' | Should -Be 0
+        Compare-AccessLevel 'junk' 'RX' | Should -BeLessThan 0
+    }
+    It 'finds a higher level already granted to these SIDs' {
+        $m = [pscustomobject]@{ grants = @(
+            [pscustomobject]@{ sid = 'S-1-5-21-1-2-3-1001'; access = 'F' },
+            [pscustomobject]@{ sid = 'S-1-5-32-545'; access = 'M' }
+        ) }
+        Get-HigherGrantedAccess $m @('S-1-5-21-1-2-3-1001') 'RX' | Should -Be 'F'
+        Get-HigherGrantedAccess $m @('S-1-5-32-545') 'RX' | Should -Be 'M'
+        Get-HigherGrantedAccess $m @('S-1-5-21-1-2-3-1001', 'S-1-5-32-545') 'M' | Should -Be 'F'
+        Get-HigherGrantedAccess $m @('S-1-5-21-1-2-3-1001') 'F' | Should -BeNullOrEmpty
+        Get-HigherGrantedAccess $m @('S-1-5-21-9-9-9-1001') 'RX' | Should -BeNullOrEmpty
+        Get-HigherGrantedAccess $null @('S-1-5-21-1-2-3-1001') 'RX' | Should -BeNullOrEmpty
+    }
+    It 'keeps the recorded level when -Access is not given' {
+        $m = [pscustomobject]@{ grants = @([pscustomobject]@{ sid = 'S-1-5-21-1-2-3-1001'; access = 'RX' }) }
+        Get-RecordedAccess $m @('S-1-5-21-1-2-3-1001') | Should -Be 'RX'
+        Get-RecordedAccess $m @('S-1-5-21-9-9-9-1001') | Should -BeNullOrEmpty
+        $junk = [pscustomobject]@{ grants = @([pscustomobject]@{ sid = 'S-1-5-21-1-2-3-1001'; access = 'GA' }) }
+        Get-RecordedAccess $junk @('S-1-5-21-1-2-3-1001') | Should -BeNullOrEmpty
+    }
+    It 'builds non-inheritable grants for files and \Users' {
+        Get-GrantArguments -Sids @('S-1-5-21-1-2-3-1001') -Access 'RX' -NoInherit | Should -Be @('*S-1-5-21-1-2-3-1001:RX')
+    }
+}
+
+Describe 'Resolve-Action' {
+    It 'toggles with no flags' {
+        Resolve-Action $false $false $false $false $true | Should -Be 'unmount'
+        Resolve-Action $false $false $false $false $false | Should -Be 'mount'
+    }
+    It 'never unmounts for permission flags' {
+        Resolve-Action $false $false $false $true $true | Should -Be 'mount'
+        Resolve-Action $true $false $false $false $true | Should -Be 'mount'
+    }
+    It 'honors -Unmount and -Reset' {
+        Resolve-Action $false $true $false $true $true | Should -Be 'unmount'
+        Resolve-Action $false $false $true $false $true | Should -Be 'reset'
+    }
+}
+
+Describe 'Failure summary' {
+    It 'sorts icacls error lines by cause' {
+        Get-IcaclsFailureCategory 'G:\x: Access is denied.' | Should -Be 'AccessDenied'
+        Get-IcaclsFailureCategory 'G:\x: The system cannot find the path specified.' | Should -Be 'NotFound'
+        Get-IcaclsFailureCategory 'G:\x: The cloud file provider is not running.' | Should -Be 'Other'
+    }
+    It 'counts what the lines did not explain as other' {
+        Format-FailureSummary -Total 151 -Stats @{ AccessDenied = 6; NotFound = 140; Other = 0 } |
+            Should -Be '6 access denied, 140 not found or path too long, 5 other'
+        Format-FailureSummary -Total 2 -Stats @{ AccessDenied = 2; NotFound = 0; Other = 0 } | Should -Be '2 access denied'
+    }
+}
+
+Describe 'Safe tree grant' {
+    # Junctions need no elevation. fsutil may, and without it the tag is
+    # unreadable, which also counts as a link. Either way the junction is skipped.
+    BeforeAll {
+        $script:root = Join-Path $TestDrive 'profile'
+        $script:outside = Join-Path $TestDrive 'outside'
+        foreach ($d in @("$root\clean\deeper", "$root\mixed\sub", $outside)) {
+            $null = New-Item -ItemType Directory -Path $d -Force
+        }
+        Set-Content -LiteralPath "$root\mixed\file.txt" -Value 'x'
+        Set-Content -LiteralPath "$root\clean\deeper\file.txt" -Value 'x'
+        & cmd.exe /c mklink /J "$root\mixed\link" "$outside" | Out-Null
+        $script:drive = $root.Substring(0, 1)
+    }
+    BeforeEach {
+        Mock Invoke-GrantWithRetry { [pscustomobject]@{ Failures = 0 } }
+    }
+    It 'never touches the junction or anything behind it' {
+        Invoke-SafeTreeGrant -Root $root -Grants @('*S-1-5-32-545:(OI)(CI)RX') -FileGrants @('*S-1-5-32-545:RX') -DriveLetter $drive | Should -Be 0
+        Should -Invoke Invoke-GrantWithRetry -Times 0 -Exactly -ParameterFilter { $Path -like '*\link*' -or $Path -like "$outside*" }
+    }
+    It 'hands clean subtrees to /T and walks the rest' {
+        Invoke-SafeTreeGrant -Root $root -Grants @('*S-1-5-32-545:(OI)(CI)RX') -FileGrants @('*S-1-5-32-545:RX') -DriveLetter $drive | Out-Null
+        Should -Invoke Invoke-GrantWithRetry -Times 1 -Exactly -ParameterFilter { $Path -eq "$root\clean" -and $Recurse }
+        Should -Invoke Invoke-GrantWithRetry -Times 1 -Exactly -ParameterFilter { $Path -eq "$root\mixed\sub" -and $Recurse }
+        Should -Invoke Invoke-GrantWithRetry -Times 1 -Exactly -ParameterFilter { $Path -eq "$root\mixed" -and -not $Recurse }
+        Should -Invoke Invoke-GrantWithRetry -Times 1 -Exactly -ParameterFilter { $Path -eq $root -and -not $Recurse }
+        Should -Invoke Invoke-GrantWithRetry -Times 1 -Exactly -ParameterFilter { $Path -eq "$root\mixed\file.txt" -and -not $Recurse }
+    }
+}

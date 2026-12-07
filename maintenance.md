@@ -41,7 +41,8 @@ If you have not yet, confirm the three things the spec flagged as unverified, an
 
 - `Set-Disk -Guid` fixes a signature collision (mount an image on the machine it came from).
 - `diskpart` over stdin works. Search the log for "retrying with a script file"; if it shows up every time, stdin does not work on that build.
-- `icacls` propagation from a profile root reaches children that inherit, and the `/T /L` repair does not walk through junctions. The integration test's host-ACL check covers this.
+- `icacls` propagation from a profile root reaches children that inherit and stops at junctions, symlinks and mount points. The integration test's host-ACL checks cover this for junctions, directory and file symlinks, and a volume mount point. `icacls /T` itself does walk into junctions; the tool only hands it subtrees it has listed and found free of links.
+- Paths past 260 characters get granted through the `\\?\` prefix under Windows PowerShell 5.1. The integration test checks a file and folder under `Documents\LongTop`.
 
 Fill in the Performance table in `README.md` the first time you have a large profile to measure.
 
@@ -64,10 +65,10 @@ Check the SignPath token has not expired. A failed signing step fails the releas
 1. Add an entry to `changes.md`.
 2. Commit with a conventional prefix where it fits (`fix:`, `security:`, `feat:`, `perf:`). Those become headings in the release notes. Anything else lands under Other. `docs:`, `ci:` and `chore:` are left out unless they are all there is.
 3. Tag and push: `git tag v2.0.1` then `git push origin v2.0.1`. Or create the tag in the GitHub web UI under Releases > Draft a new release > Choose a tag, then cancel the draft, since the workflow makes the release.
-4. Tags with `-rc` or `-beta` become pre-releases.
+4. Any tag with a suffix (`-rc1`, `-beta2`, `-alpha1`) becomes a pre-release.
 5. Watch the Release run. When it finishes, scan `VHDOneClick.exe` on VirusTotal and add the result link to the release description.
 6. If Defender flags it, submit it at Microsoft's security intelligence submission portal as a false positive and note that in the release.
 
 ## 7. If the hosted runner cannot mount VHDX
 
-The integration step will fail on mount. Set the repository variable `SKIP_INTEGRATION` to `true`, and run `tests\Integration.ps1` on a local Windows VM before each tag instead. DO NOT skip it without running it somewhere, since it is the only automated check that host ACLs survive the junction cases.
+The integration step, in both `ci.yml` and `release.yml`, will fail on mount. Set the repository variable `SKIP_INTEGRATION` to `true`, and run `tests\Integration.ps1` on a local Windows VM before each tag instead, once with `-Exe` and once with `-Script out\VHDOneClick-Main.ps1`. DO NOT skip it without running it somewhere, since it is the only automated check that host ACLs survive the junction cases.

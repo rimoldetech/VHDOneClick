@@ -98,7 +98,7 @@ function ConvertTo-ReleaseNotes {
     }
 
     if (-not $Signed) {
-        [void]$sb.AppendLine('**This build is unsigned.** Windows SmartScreen and Defender may warn. Check the SHA-256 below, or use VHDOneClick-scripts.zip instead.')
+        [void]$sb.AppendLine('**This build is unsigned.** Windows SmartScreen and Defender may warn. Check the SHA-256 below, or use VHDOneClick-Entrypoint.bat and VHDOneClick-Main.ps1 (also in VHDOneClick-scripts.zip) instead.')
         [void]$sb.AppendLine()
     }
     if ($HashLines) {

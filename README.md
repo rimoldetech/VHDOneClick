@@ -34,11 +34,12 @@ The original image is never written. Everything goes into a differencing disk ne
 
 ### The scripts
 
-For people who will not run an unsigned exe, `VHDOneClick-scripts.zip` on each release has the same logic as plain files.
+For people who will not run an unsigned exe, each release also has `VHDOneClick-Entrypoint.bat` and `VHDOneClick-Main.ps1` as loose files, built from the same tag as the exe, plus `VHDOneClick-scripts.zip` with both inside. Same logic, plain text you can read first.
 
-1. Unzip `VHDOneClick-Entrypoint.bat` and `VHDOneClick-Main.ps1` into the image folder.
-2. Right-click `VHDOneClick-Entrypoint.bat` and choose **Run as administrator**.
-3. Everything else works the same as the exe. Parameters go after the batch file name: `VHDOneClick-Entrypoint.bat -Deep`.
+1. Download `VHDOneClick-Entrypoint.bat` and `VHDOneClick-Main.ps1` (or unzip them from the zip) into the image folder.
+2. Right-click each file, open **Properties** and tick **Unblock**, since Windows shows a security prompt for a downloaded `.bat`. The `.ps1` runs either way, because the `.bat` passes `-ExecutionPolicy Bypass`.
+3. Right-click `VHDOneClick-Entrypoint.bat` and choose **Run as administrator**.
+4. Everything else works the same as the exe. Parameters go after the batch file name: `VHDOneClick-Entrypoint.bat -Mount -Deep`.
 
 Or from an elevated PowerShell, wherever the script is:
 
@@ -57,11 +58,13 @@ No parameters is the normal path: mount if unmounted, unmount if mounted.
 | `-Unmount` | Unmount only. |
 | `-Reset` | Unmount, delete the diff, create a fresh one and mount it. Use after the image file changed. |
 | `-GrantAllUsers` | Also grant `BUILTIN\Users`, for shared bench machines where several accounts need in. |
-| `-Access F\|M\|RX` | Access level granted. Default `F` (full), since writes land in a throwaway diff. |
-| `-Deep` | Recursive grant over every file in every profile, four profiles at a time. Slower, for when you want certainty. |
+| `-Access F\|M\|RX` | Access level granted, to the detected user and, with `-GrantAllUsers`, to `BUILTIN\Users`. Default `F` (full), since writes land in a throwaway diff. Raising it works on an existing diff; lowering it needs `-Reset`, and the tool stops and says so. |
+| `-Deep` | Walk every folder and file in every profile instead of the first three levels. Slower, for when you want certainty. |
 | `-ClearReadOnly` | Clear the read-only flag the tool set on the image, then exit. |
 | `-Sid <SID>` | Grant this SID instead of the detected user. Mostly for testing. |
 | `-ShowVersion` | Print the version and exit. |
+
+`-Deep`, `-Access`, `-GrantAllUsers` and `-Sid` never unmount. On a mounted image they re-run the permission pass, the same as `-Mount`.
 
 Examples with the exe, from an elevated prompt:
 
@@ -70,6 +73,8 @@ VHDOneClick.exe -Image E:\client\backup.vhdx
 VHDOneClick.exe -Reset
 VHDOneClick.exe -Mount -GrantAllUsers -Access RX
 ```
+
+That last one on a diff first mounted with the default `F` stops with "This diff already grants F". Use `-Reset -GrantAllUsers -Access RX` instead.
 
 PS2EXE reserves `-?`, `-debug`, `-extract`, `-wait` and `-end` on the exe itself. None of the tool's parameters collide with them.
 
@@ -83,9 +88,11 @@ Exit codes: `0` success, `1` error, `2` mounted but some permissions failed, `3`
 
 **Why the old version failed.** It granted `BUILTIN\Administrators`, which images already had. Explorer runs non-elevated, and in a non-elevated token Administrators is deny-only, so that grant did nothing for browsing. v2 grants the actual user's SID.
 
-**The permission pass.** On each profile root (`X:\Users\<name>`) it adds one inheritable ACE for the user and lets Windows propagate it to children that inherit. Then it walks the first three folder levels of each profile and checks each folder with `Get-Acl`. Folders with protected ACLs (inheritance turned off) get a recursive grant on that subtree only. If `icacls` hits access denied, it runs `takeown /a` on that one folder and retries once. `-Deep` skips the walk and does the full recursive grant instead.
+**The permission pass.** `\Users` gets a plain read grant, just enough to list the profiles. On each profile root (`X:\Users\<name>`) it adds one inheritable ACE for the user and lets Windows propagate it to children that inherit. Then it walks the first three folder levels of each profile and checks each folder with `Get-Acl`. Folders with protected ACLs (inheritance turned off) get a recursive grant on that subtree only. If `icacls` hits access denied, it runs `takeown /a` on that one folder and retries once. `-Deep` does the recursive grant over every profile instead of the three-level check. Anything already granted is skipped, so a retry after failures costs a walk, not a full pass.
 
-**Links are never followed.** Profiles contain junctions like `Application Data` that point at absolute paths such as `C:\Users\<name>\AppData\Roaming`. On your machine, `C:` is your own drive. Every `icacls` call passes `/L` so it acts on the link and not its target, enumeration skips reparse points, `takeown` never recurses, and any path that does not start with the mounted drive letter is refused. The old version could change host ACLs when usernames matched.
+**How a recursive grant works.** The tool lists the subtree first, without reading ACLs. Any folder with nothing below it but plain files and folders goes to `icacls /T` in one call. A folder that holds a link, a path near the 260-character limit or a folder that cannot be listed gets walked one entry at a time instead, with long paths passed as `\\?\` paths.
+
+**Links are never followed.** Profiles contain junctions like `Application Data` that point at absolute paths such as `C:\Users\<name>\AppData\Roaming`. On your machine, `C:` is your own drive. `icacls /T` walks into junctions even with `/L`, so the tool never hands `/T` a folder it has not listed and found free of links. A folder entry counts as a link when its reparse tag is a name surrogate (`fsutil reparsepoint query`): junctions, directory symlinks, volume mount points and WSL links. An entry whose tag cannot be read counts as a link too. OneDrive placeholder folders are reparse points but real folders, so they get walked. Hard links need nothing: on NTFS they are files only and cannot leave their volume. Every `icacls` call passes `/L`, so a file symlink gets its own ACL changed and never its target's. `takeown` never recurses, and any path that does not start with the mounted drive letter is refused.
 
 **State marker.** When the pass finishes with no failures, the tool writes `X:\.vhdoneclick.json` (Hidden, not System) inside the mounted volume. It records which SIDs were granted, at what level, when, and on which machine. It lives in the diff, so deleting the diff also forgets it. Carry the image and diff to another machine and the new user gets granted without redoing the first one. Any failure leaves the user marked incomplete, so the next mount retries.
 
@@ -121,7 +128,7 @@ Measured numbers go here once they exist. Nothing is measured yet, so treat "muc
 ## Security notes
 
 - **Do not run anything from the mounted volume.** If the image came from someone else, treat it as untrusted. Opening it at all means Windows' NTFS driver parses data someone else controls.
-- **Loose scripts are tamperable.** The tool runs elevated. If you use the `.ps1` and `.bat` from a folder other people can write to, someone could swap them. The exe embeds the script, so this applies to the scripts zip, not the exe. Verify the exe with its hash, and the signature once releases are signed.
+- **Loose scripts are tamperable.** The tool runs elevated. If you use the `.ps1` and `.bat` from a folder other people can write to, someone could swap them. The exe embeds the script, so this applies to the loose files and the scripts zip, not the exe. Each one is in `SHA256SUMS.txt` and the attestation. Verify the exe with its hash, and the signature once releases are signed.
 - **Grants are narrow by default.** Only the detected user gets access. `-GrantAllUsers` is opt-in.
 - **`-ExecutionPolicy Bypass`** only appears in the batch launcher and only affects that one PowerShell process. The exe does not need it.
 - **diskpart commands** go over stdin. If that fails they go into a randomly named file in `%SystemRoot%\Temp`, created with create-new semantics so a file planted under the same name cannot be reused. That folder lets standard users create files but not open each other's, so this is narrower than the user's own `%TEMP%`.
@@ -165,10 +172,10 @@ You are mounting the image on the machine it came from and the fix did not work.
 D through Z are all taken. Disconnect a drive or network share.
 
 **Some folders still prompt**
-The console printed a failure count, and the log has the paths. Run the tool again with `-Mount`, which retries. If the same folders keep failing, run with `-Deep`. If that fails too, run with `-Reset` and open an issue with the log.
+The console printed a failure count split by cause, and the log has the paths. Run the tool again with `-Mount`, which retries. If the same folders keep failing, run with `-Mount -Deep`. If that fails too, run with `-Reset` and open an issue with the log.
 
 **Windows Defender or SmartScreen flags the exe**
-PS2EXE output gets flagged more often than most programs, since its launcher stub is common in malware. Check the hash, use the scripts zip, or report the false positive to Microsoft. Signed releases flag far less.
+PS2EXE output gets flagged more often than most programs, since its launcher stub is common in malware. Check the hash, use the loose `.bat` and `.ps1`, or report the false positive to Microsoft. Signed releases flag far less.
 
 ## Building
 
@@ -181,7 +188,7 @@ To build locally on Windows:
 3. `powershell -NoProfile -File tools\Build.ps1 -Version 2.0.0-local -OutDir out`
 4. From an elevated prompt: `powershell -NoProfile -File tests\Integration.ps1 -Exe out\VHDOneClick.exe`
 
-Now `out\` holds `VHDOneClick.exe` and `VHDOneClick-scripts.zip`, the same as a release minus signing.
+Now `out\` holds `VHDOneClick.exe`, `VHDOneClick-Main.ps1`, `VHDOneClick-Entrypoint.bat` and `VHDOneClick-scripts.zip`, the same as a release minus signing.
 
 ## License
 

@@ -1,6 +1,7 @@
 name: CI
 
-# Lint, unit tests and a test build on every push and pull request.
+# Lint, unit tests, a test build and the integration test on every push
+# and pull request.
 # No release. The exe is uploaded as a workflow artifact.
 
 on:
@@ -40,12 +41,21 @@ jobs:
           Write-Output $out
           if ($code -ne 0) { throw "VHDOneClick.exe -ShowVersion exited $code" }
 
+      # The only automated check that grants never leave the mounted image
+      # through junctions, symlinks or mount points. Runs on every push.
+      - name: Integration test
+        if: vars.SKIP_INTEGRATION != 'true'
+        shell: powershell
+        run: .\tests\Integration.ps1 -Exe "$PWD\out\VHDOneClick.exe"
+
       # actions/upload-artifact v7.0.2
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: VHDOneClick-ci-${{ github.sha }}
           path: |
             out/VHDOneClick.exe
+            out/VHDOneClick-Main.ps1
+            out/VHDOneClick-Entrypoint.bat
             out/VHDOneClick-scripts.zip
             testResults.xml
           retention-days: 14

@@ -14,6 +14,49 @@
 #  License: GPL-3.0. Source: https://github.com/rimoldetech/VHDOneClick
 # ============================================================
 
+<#
+.SYNOPSIS
+Mounts a VHD/VHDX through a differencing disk and opens it in Explorer.
+No arguments: mount if unmounted, unmount if mounted.
+
+.PARAMETER Image
+Use this image instead of scanning the tool's folder.
+
+.PARAMETER Mount
+Mount only. If already mounted, re-check permissions and open Explorer.
+
+.PARAMETER Unmount
+Unmount only.
+
+.PARAMETER Reset
+Unmount, delete the diff, create a fresh one and mount it.
+
+.PARAMETER GrantAllUsers
+Also grant BUILTIN\Users.
+
+.PARAMETER Access
+F, M or RX. Default F. Applies to the detected user and, with
+-GrantAllUsers, to BUILTIN\Users. Lowering it on an existing diff
+needs -Reset.
+
+.PARAMETER Deep
+Walk every folder and file in every profile instead of the first
+three levels.
+
+.PARAMETER ClearReadOnly
+Clear the read-only flag the tool set on the image, then exit.
+
+.PARAMETER Sid
+Grant this SID instead of the detected user.
+
+.PARAMETER ShowVersion
+Print the version and exit.
+
+.NOTES
+-Deep, -Access, -GrantAllUsers and -Sid never unmount. On a mounted
+image they re-run the permission pass, the same as -Mount.
+#>
+
 param(
     [string]$Image,
     [switch]$Mount,
@@ -34,6 +77,9 @@ $ScriptVersion = '2.0.0-dev'
 # Captured at load time. Empty inside a PS2EXE build.
 $script:LoadScriptRoot = $PSScriptRoot
 
+# Functions have their own $PSBoundParameters, so record this here.
+$script:AccessGiven = $PSBoundParameters.ContainsKey('Access')
+
 $script:AllUsersSid       = 'S-1-5-32-545'
 $script:MarkerName        = '.vhdoneclick.json'
 $script:MarkerSchema      = 1
@@ -44,12 +90,15 @@ $script:AttachTimeoutSec  = 20
 $script:LetterTimeoutSec  = 20
 $script:LetterSettleMs    = 1000
 $script:VerifyDepth       = 3
-$script:DeepParallel      = 4
+# Paths at or over this length get the \\?\ prefix, and a subtree that
+# contains one is walked by the script instead of handed to icacls /T.
+$script:LongPathAt        = 240
 
 $script:LogFile    = $null
 $script:LogBuffer  = New-Object System.Collections.Generic.List[string]
 $script:ExitCode   = 0
 $script:FromExplorer = $null
+$script:FailureStats = @{ AccessDenied = 0; NotFound = 0; Other = 0 }
 
 # ------------------------------------------------------------
 #  Pure helpers (no system changes; covered by Pester)
@@ -103,11 +152,112 @@ function Test-PathOnDrive {
         [string]$Path,
         [string]$DriveLetter
     )
+    # A pure string check, so it also works past MAX_PATH where
+    # GetFullPath throws. Paths here come from enumeration, never from
+    # user input, but . and .. segments are refused anyway.
     if (-not $Path -or -not $DriveLetter) { return $false }
-    if ($Path.StartsWith('\\')) { return $false }
-    try { $full = [IO.Path]::GetFullPath($Path) } catch { return $false }
+    $p = ConvertFrom-LongPath $Path
+    if ($p.StartsWith('\\') -or $p.Contains('/')) { return $false }
+    if ($p -match '(^|\\)\.{1,2}(\\|$)') { return $false }
     $root = ($DriveLetter.Substring(0, 1) + ':\')
-    return $full.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)
+    return $p.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)
+}
+
+function ConvertTo-LongPath {
+    # Adds the \\?\ prefix to local paths at or over LongPathAt, so icacls,
+    # fsutil and the FileSystem provider reach past MAX_PATH.
+    param([string]$Path)
+    if (-not $Path -or $Path.StartsWith('\\')) { return $Path }
+    if ($Path.Length -lt $script:LongPathAt) { return $Path }
+    return ('\\?\' + $Path)
+}
+
+function ConvertFrom-LongPath {
+    param([string]$Path)
+    if ($Path -and $Path.StartsWith('\\?\') -and -not $Path.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) {
+        return $Path.Substring(4)
+    }
+    return $Path
+}
+
+function Test-NameSurrogateTag {
+    # Bit 29 of a reparse tag marks a name surrogate: junctions
+    # (0xA0000003, also volume mount points), symlinks (0xA000000C), WSL
+    # links and anything else that points at another path. Cloud-file
+    # placeholders (OneDrive) do not have it and are real folders.
+    # [long], so a hex literal past 0x7FFFFFFF (an Int32 in PowerShell)
+    # still works.
+    param([long]$Tag)
+    return (($Tag -band 0x20000000L) -ne 0)
+}
+
+function ConvertFrom-FsutilReparseOutput {
+    # The tag is the first 8-digit hex value fsutil prints. Its labels are
+    # localized, the hex is not. $null when there is none.
+    param([string[]]$Lines)
+    foreach ($l in $Lines) {
+        if ($l -match '0x([0-9A-Fa-f]{8})\b') { return [Convert]::ToUInt32($Matches[1], 16) }
+    }
+    return $null
+}
+
+function Compare-AccessLevel {
+    # Positive when A grants more than B. Unknown levels rank lowest.
+    param([string]$A, [string]$B)
+    $rank = @{ 'RX' = 1; 'M' = 2; 'F' = 3 }
+    $ra = 0; $rb = 0
+    if ($A -and $rank.ContainsKey($A)) { $ra = $rank[$A] }
+    if ($B -and $rank.ContainsKey($B)) { $rb = $rank[$B] }
+    return ($ra - $rb)
+}
+
+function Get-HigherGrantedAccess {
+    # The highest level the marker records for any of these SIDs, when it is
+    # above the requested level. icacls /grant only adds, so lowering a level
+    # on an existing diff needs a fresh diff.
+    param([object]$Marker, [string[]]$Sids, [string]$Access)
+    if (-not $Marker -or -not $Marker.grants) { return $null }
+    $best = $null
+    foreach ($g in @($Marker.grants)) {
+        if (-not $g -or ($Sids -notcontains [string]$g.sid)) { continue }
+        $lvl = [string]$g.access
+        if ((Compare-AccessLevel $lvl $Access) -le 0) { continue }
+        if (-not $best -or (Compare-AccessLevel $lvl $best) -gt 0) { $best = $lvl }
+    }
+    return $best
+}
+
+function Get-RecordedAccess {
+    # The highest level the marker records for any of these SIDs, or $null.
+    # Used when -Access is not given, so a plain double-click keeps the level
+    # someone chose earlier instead of raising it back to the default F.
+    param([object]$Marker, [string[]]$Sids)
+    if (-not $Marker -or -not $Marker.grants) { return $null }
+    $best = $null
+    foreach ($g in @($Marker.grants)) {
+        if (-not $g -or ($Sids -notcontains [string]$g.sid)) { continue }
+        $lvl = [string]$g.access
+        if ((Compare-AccessLevel $lvl 'RX') -lt 0) { continue }
+        if (-not $best -or (Compare-AccessLevel $lvl $best) -gt 0) { $best = $lvl }
+    }
+    return $best
+}
+
+function Resolve-Action {
+    # What a run does. Permission flags never unmount: on a mounted image
+    # they re-run the pass, the same as -Mount.
+    param(
+        [bool]$Mount,
+        [bool]$Unmount,
+        [bool]$Reset,
+        [bool]$PermissionFlags,
+        [bool]$Attached
+    )
+    if ($Unmount) { return 'unmount' }
+    if ($Reset) { return 'reset' }
+    if ($Mount -or $PermissionFlags) { return 'mount' }
+    if ($Attached) { return 'unmount' }
+    return 'mount'
 }
 
 function Test-SidString {
@@ -185,6 +335,29 @@ function Get-IcaclsErrorLines {
         $_ -notmatch 'Successfully processed' -and
         $_ -notmatch '^processed (file|dir):'
     })
+}
+
+function Get-IcaclsFailureCategory {
+    # AccessDenied, NotFound (dead links and paths past MAX_PATH) or Other.
+    # Messages are English only; localized Windows lands in Other.
+    param([string]$Line)
+    if ($Line -match 'Access is denied') { return 'AccessDenied' }
+    if ($Line -match 'cannot find the (path|file) specified') { return 'NotFound' }
+    return 'Other'
+}
+
+function Format-FailureSummary {
+    # "6 access denied, 2 not found or path too long". The icacls summary
+    # count is the total; lines it did not explain count as other.
+    param([int]$Total, [hashtable]$Stats)
+    $denied = [int]$Stats['AccessDenied']
+    $notFound = [int]$Stats['NotFound']
+    $other = [Math]::Max(0, $Total - $denied - $notFound)
+    $parts = @()
+    if ($denied) { $parts += ('{0} access denied' -f $denied) }
+    if ($notFound) { $parts += ('{0} not found or path too long' -f $notFound) }
+    if ($other) { $parts += ('{0} other' -f $other) }
+    return ($parts -join ', ')
 }
 
 function Get-LogsToRemove {
@@ -270,11 +443,16 @@ function ConvertFrom-MarkerJson {
 }
 
 function Get-GrantArguments {
+    # -NoInherit for files and for \Users, where an inheritable ACE would
+    # only add one more propagation.
     param(
         [string[]]$Sids,
-        [string]$Access
+        [string]$Access,
+        [switch]$NoInherit
     )
-    @($Sids | ForEach-Object { '*' + $_ + ':(OI)(CI)' + $Access })
+    $flags = '(OI)(CI)'
+    if ($NoInherit) { $flags = '' }
+    @($Sids | ForEach-Object { '*' + $_ + ':' + $flags + $Access })
 }
 
 function Get-ReleaseVersionNumber {
@@ -540,10 +718,15 @@ function Get-DiffAttached {
 }
 
 function Dismount-Diff {
-    param([string]$DiffPath)
+    # -ForReset: the diff is about to be deleted, so do not say it is kept.
+    param([string]$DiffPath, [switch]$ForReset)
     try {
         Dismount-DiskImage -ImagePath $DiffPath -ErrorAction Stop | Out-Null
-        Write-Log 'Status : Unmounted. Diff kept for faster next access.' -Level Ok
+        if ($ForReset) {
+            Write-Log 'Reset  : unmounted.' -Level Info
+        } else {
+            Write-Log 'Status : Unmounted. Diff kept for faster next access.' -Level Ok
+        }
     } catch {
         Stop-Tool 1 ('Could not unmount: ' + $_.Exception.Message)
     }
@@ -785,7 +968,10 @@ function Test-IsReparsePoint {
 }
 
 function Invoke-Icacls {
-    # One icacls call with /L (act on links, never their targets) and /C.
+    # One icacls call with /L (act on a link itself, never its target) and
+    # /C. -Recurse adds /T, and /T DOES walk into junctions and symlinks
+    # despite /L. So only Invoke-SafeTreeGrant passes -Recurse, and only for
+    # a subtree it has just listed and found free of links.
     # Returns Failures (-1 means unknown), ExitCode, ErrorLines.
     param(
         [string]$Path,
@@ -794,7 +980,7 @@ function Invoke-Icacls {
         [string]$DriveLetter
     )
     Assert-OnDrive -Path $Path -DriveLetter $DriveLetter
-    $argList = @($Path, '/grant') + $Grants
+    $argList = @((ConvertTo-LongPath $Path), '/grant') + $Grants
     if ($Recurse) { $argList += '/T' }
     $argList += @('/C', '/L', '/Q')
     $r = Invoke-Native -FilePath (Get-SystemTool 'icacls.exe') -ArgumentList $argList
@@ -811,7 +997,8 @@ function Invoke-Icacls {
 
 function Invoke-GrantWithRetry {
     # Grant; on access denied take ownership for Administrators on that one
-    # path (never /r) and retry once.
+    # path (never /r) and retry once. Error lines from the final attempt go
+    # to the log and into the failure counts.
     param(
         [string]$Path,
         [string[]]$Grants,
@@ -821,44 +1008,210 @@ function Invoke-GrantWithRetry {
     $res = Invoke-Icacls -Path $Path -Grants $Grants -Recurse:$Recurse -DriveLetter $DriveLetter
     if ($res.Failures -gt 0 -and $res.Denied) {
         Assert-OnDrive -Path $Path -DriveLetter $DriveLetter
-        $t = Invoke-Native -FilePath (Get-SystemTool 'takeown.exe') -ArgumentList @('/a', '/f', $Path)
+        $t = Invoke-Native -FilePath (Get-SystemTool 'takeown.exe') -ArgumentList @('/a', '/f', (ConvertTo-LongPath $Path))
         Write-Log ('takeown /a on {0} exit {1}' -f $Path, $t.ExitCode) -Level Detail -FileOnly
         $res = Invoke-Icacls -Path $Path -Grants $Grants -Recurse:$Recurse -DriveLetter $DriveLetter
     }
-    foreach ($l in $res.ErrorLines) { Write-Log ('icacls: ' + $l) -Level Detail -FileOnly }
+    foreach ($l in $res.ErrorLines) {
+        Write-Log ('icacls: ' + $l) -Level Detail -FileOnly
+        $script:FailureStats[(Get-IcaclsFailureCategory $l)]++
+    }
     return $res
 }
 
+function Get-AccessRightsMask {
+    param([string]$Access)
+    switch ($Access) {
+        'F'  { return [int][Security.AccessControl.FileSystemRights]::FullControl }
+        'M'  { return [int][Security.AccessControl.FileSystemRights]::Modify }
+        'RX' { return [int][Security.AccessControl.FileSystemRights]::ReadAndExecute }
+        default { return 0 }
+    }
+}
+
 function Test-HasAllSids {
-    param([string]$Path, [string[]]$Sids)
+    # True when every SID has an Allow ACE here that covers Access. Without
+    # Access, any Allow ACE counts. An unreadable ACL counts as missing, so
+    # the caller grants.
+    param([string]$Path, [string[]]$Sids, [string]$Access)
     try {
-        $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+        $acl = Get-Acl -LiteralPath (ConvertTo-LongPath $Path) -ErrorAction Stop
         $rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
     } catch {
         return $false
     }
+    $need = Get-AccessRightsMask $Access
     foreach ($s in $Sids) {
         $hit = $false
         foreach ($r in $rules) {
-            if ($r.AccessControlType -eq 'Allow' -and $r.IdentityReference.Value -eq $s) { $hit = $true; break }
+            if ($r.AccessControlType -ne 'Allow' -or $r.IdentityReference.Value -ne $s) { continue }
+            $have = [int]$r.FileSystemRights
+            # 0x10000000 is GENERIC_ALL, which can show up unmapped.
+            if ((($have -band $need) -eq $need) -or (($have -band 0x10000000) -ne 0)) { $hit = $true; break }
         }
         if (-not $hit) { return $false }
     }
     return $true
 }
 
-function Get-ChildDirectories {
-    # Direct child directories that are not reparse points.
+function Get-DirectoryEntries {
+    # Direct children of a folder. Listing a folder reads only its own
+    # entries, so this never follows a link. The \\?\ form is tried first so
+    # long names do not break the listing. $null when it cannot be listed.
     param([string]$Path)
-    @(Get-ChildItem -LiteralPath $Path -Directory -Force -ErrorAction SilentlyContinue |
-        Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) })
+    $plain = ConvertFrom-LongPath $Path
+    $forms = @('\\?\' + $plain)
+    if ($plain.Length -lt $script:LongPathAt) { $forms += $plain }
+    $err = ''
+    foreach ($f in $forms) {
+        try {
+            return , @(Get-ChildItem -LiteralPath $f -Force -ErrorAction Stop)
+        } catch {
+            $err = $_.Exception.Message
+        }
+    }
+    Write-Log ('Cannot list {0}: {1}' -f $plain, $err) -Level Detail -FileOnly
+    return $null
+}
+
+function Get-ReparseTag {
+    # The reparse tag of a link itself (fsutil opens the reparse point, not
+    # its target). $null when fsutil fails or prints no tag.
+    param([string]$Path)
+    $r = Invoke-Native -FilePath (Get-SystemTool 'fsutil.exe') -ArgumentList @('reparsepoint', 'query', (ConvertTo-LongPath $Path))
+    if ($r.ExitCode -ne 0) { return $null }
+    return (ConvertFrom-FsutilReparseOutput $r.Output)
+}
+
+function Test-IsLinkEntry {
+    # True for a folder entry a walk must not enter or grant through. A
+    # reparse point whose tag cannot be read counts as a link: unknown means
+    # unsafe. Files are never treated as links here: nothing can walk into a
+    # file, and every icacls call passes /L, so a file symlink gets its own
+    # ACL changed, never its target's. That also keeps fsutil off the
+    # thousands of OneDrive placeholder files a profile can hold.
+    param([object]$Item)
+    if (-not $Item.PSIsContainer) { return $false }
+    if (-not ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+    $tag = Get-ReparseTag (ConvertFrom-LongPath $Item.FullName)
+    if ($null -eq $tag) { return $true }
+    return (Test-NameSurrogateTag $tag)
+}
+
+function Write-LinkSkip {
+    param([object]$Item)
+    $target = ''
+    try { $target = (@($Item.Target) | Where-Object { $_ }) -join ', ' } catch { $target = '' }
+    if (-not $target) { $target = '(target unknown)' }
+    Write-Log ('Link   : skipped {0} -> {1}' -f (ConvertFrom-LongPath $Item.FullName), $target) -Level Detail -FileOnly
+}
+
+function Get-ChildDirectories {
+    # Direct child folders as paths, minus links. Cloud-file placeholders
+    # (OneDrive) are reparse points but real folders, so they stay.
+    param([string]$Path)
+    $entries = Get-DirectoryEntries $Path
+    if ($null -eq $entries) { return }
+    foreach ($e in $entries) {
+        if (-not $e.PSIsContainer) { continue }
+        if (Test-IsLinkEntry $e) { Write-LinkSkip $e; continue }
+        ConvertFrom-LongPath $e.FullName
+    }
+}
+
+function Add-SpecialPath {
+    # Marks a folder and each ancestor up to the scan root as special.
+    param([object]$Set, [object]$ParentOf, [string]$Path)
+    $p = $Path
+    while ($p -and $Set.Add($p)) {
+        if (-not $ParentOf.ContainsKey($p)) { break }
+        $p = $ParentOf[$p]
+    }
+}
+
+function Get-TreeScan {
+    # Lists a subtree once, without reading ACLs and without following links.
+    # A folder is special when it, or anything below it, holds a link, a path
+    # at or over LongPathAt, or a folder that cannot be listed. Everything
+    # that is not special is free of links and safe to hand to icacls /T.
+    param([string]$Root, [string]$DriveLetter)
+    $cmp = [StringComparer]::OrdinalIgnoreCase
+    $special = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList $cmp
+    $unlisted = New-Object 'System.Collections.Generic.HashSet[string]' -ArgumentList $cmp
+    $parentOf = New-Object 'System.Collections.Generic.Dictionary[string,string]' -ArgumentList $cmp
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $folders = 0
+    $links = 0
+    $stack.Push($Root)
+    while ($stack.Count -gt 0) {
+        $dir = $stack.Pop()
+        Assert-OnDrive -Path $dir -DriveLetter $DriveLetter
+        $folders++
+        $entries = Get-DirectoryEntries $dir
+        if ($null -eq $entries) {
+            $null = $unlisted.Add($dir)
+            Add-SpecialPath -Set $special -ParentOf $parentOf -Path $dir
+            continue
+        }
+        foreach ($e in $entries) {
+            $p = ConvertFrom-LongPath $e.FullName
+            if (Test-IsLinkEntry $e) {
+                $links++
+                Write-LinkSkip $e
+                Add-SpecialPath -Set $special -ParentOf $parentOf -Path $dir
+                continue
+            }
+            if ($p.Length -ge $script:LongPathAt) {
+                Add-SpecialPath -Set $special -ParentOf $parentOf -Path $dir
+            }
+            if ($e.PSIsContainer) {
+                $parentOf[$p] = $dir
+                $stack.Push($p)
+            }
+        }
+    }
+    [pscustomobject]@{ Special = $special; Unlisted = $unlisted; Folders = $folders; Links = $links }
+}
+
+function Invoke-SafeTreeGrant {
+    # Recursive grant that never leaves the mounted volume. Each clean
+    # subtree goes to icacls /T in one call. A special folder gets a grant on
+    # itself and on each of its files, and the walk goes on below it. Links
+    # are never entered or granted through. Returns the failure count.
+    param([string]$Root, [string[]]$Grants, [string[]]$FileGrants, [string]$DriveLetter)
+    $scan = Get-TreeScan -Root $Root -DriveLetter $DriveLetter
+    Write-Log ('Scan   : {0}: {1} folder(s), {2} link(s) skipped, {3} folder(s) walked one by one' -f $Root, $scan.Folders, $scan.Links, $scan.Special.Count) -Level Detail -FileOnly
+    $failures = 0
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $stack.Push($Root)
+    while ($stack.Count -gt 0) {
+        $dir = $stack.Pop()
+        if (-not $scan.Special.Contains($dir)) {
+            $failures += (Invoke-GrantWithRetry -Path $dir -Grants $Grants -Recurse -DriveLetter $DriveLetter).Failures
+            continue
+        }
+        $failures += (Invoke-GrantWithRetry -Path $dir -Grants $Grants -DriveLetter $DriveLetter).Failures
+        if ($scan.Unlisted.Contains($dir)) { continue }
+        $entries = Get-DirectoryEntries $dir
+        if ($null -eq $entries) { continue }
+        foreach ($e in $entries) {
+            if (Test-IsLinkEntry $e) { continue }
+            $p = ConvertFrom-LongPath $e.FullName
+            if ($e.PSIsContainer) {
+                $stack.Push($p)
+            } else {
+                $failures += (Invoke-GrantWithRetry -Path $p -Grants $FileGrants -DriveLetter $DriveLetter).Failures
+            }
+        }
+    }
+    return $failures
 }
 
 function Invoke-VerifyAndRepair {
-    # Walks the first VerifyDepth levels below a profile root. Any directory
-    # missing the ACE gets a recursive grant on that subtree only, and the
-    # walk does not descend into it.
-    param([string]$ProfilePath, [string[]]$Sids, [string[]]$Grants, [string]$DriveLetter)
+    # Walks the first VerifyDepth levels below a profile root. Any folder
+    # missing the ACE gets Invoke-SafeTreeGrant on that subtree, and the walk
+    # does not descend into it.
+    param([string]$ProfilePath, [string[]]$Sids, [string]$Access, [string[]]$Grants, [string[]]$FileGrants, [string]$DriveLetter)
     $failures = 0
     $repaired = 0
     $checked = 0
@@ -871,66 +1224,22 @@ function Invoke-VerifyAndRepair {
             Write-Log ('Skipped path outside the mounted volume: ' + $node.Path) -Level Warn
             continue
         }
-        if (-not (Test-HasAllSids -Path $node.Path -Sids $Sids)) {
-            $res = Invoke-GrantWithRetry -Path $node.Path -Grants $Grants -Recurse -DriveLetter $DriveLetter
+        if (-not (Test-HasAllSids -Path $node.Path -Sids $Sids -Access $Access)) {
+            $f = Invoke-SafeTreeGrant -Root $node.Path -Grants $Grants -FileGrants $FileGrants -DriveLetter $DriveLetter
             $repaired++
-            if ($res.Failures -gt 0) {
-                $failures += $res.Failures
-                Write-Log ('Repair left {0} failure(s) under {1}' -f $res.Failures, $node.Path) -Level Warn -FileOnly
+            if ($f -gt 0) {
+                $failures += $f
+                Write-Log ('Repair left {0} failure(s) under {1}' -f $f, $node.Path) -Level Warn -FileOnly
             }
             continue
         }
         if ($node.Depth -lt $script:VerifyDepth) {
-            foreach ($c in (Get-ChildDirectories $node.Path)) {
-                $queue.Enqueue([pscustomobject]@{ Path = $c.FullName; Depth = $node.Depth + 1 })
+            foreach ($c in @(Get-ChildDirectories $node.Path)) {
+                $queue.Enqueue([pscustomobject]@{ Path = $c; Depth = $node.Depth + 1 })
             }
         }
     }
     [pscustomobject]@{ Failures = $failures; Repaired = $repaired; Checked = $checked }
-}
-
-function Invoke-DeepGrant {
-    # Recursive grant per profile, DeepParallel processes at a time.
-    param([string[]]$Profiles, [string[]]$Grants, [string]$DriveLetter)
-    $icacls = Get-SystemTool 'icacls.exe'
-    $pending = New-Object System.Collections.Generic.Queue[string]
-    foreach ($p in $Profiles) {
-        Assert-OnDrive -Path $p -DriveLetter $DriveLetter
-        $pending.Enqueue($p)
-    }
-    $running = New-Object System.Collections.Generic.List[object]
-    $failures = 0
-    while ($pending.Count -gt 0 -or $running.Count -gt 0) {
-        while ($pending.Count -gt 0 -and $running.Count -lt $script:DeepParallel) {
-            $path = $pending.Dequeue()
-            $out = [IO.Path]::GetTempFileName()
-            $err = [IO.Path]::GetTempFileName()
-            # NTFS names cannot contain double quotes, so quoting is safe here.
-            $argLine = '"' + $path + '" /grant ' + (($Grants | ForEach-Object { '"' + $_ + '"' }) -join ' ') + ' /T /C /L /Q'
-            $proc = Start-Process -FilePath $icacls -ArgumentList $argLine -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
-            $null = $proc.Handle
-            Write-Log ('Deep   : started ' + $path) -Level Detail
-            $running.Add([pscustomobject]@{ Proc = $proc; Path = $path; Out = $out; Err = $err })
-        }
-        foreach ($job in @($running)) {
-            if ($job.Proc.HasExited) {
-                $job.Proc.WaitForExit()
-                $lines = @()
-                $lines += @(Get-Content -LiteralPath $job.Out -ErrorAction SilentlyContinue)
-                $lines += @(Get-Content -LiteralPath $job.Err -ErrorAction SilentlyContinue)
-                Remove-Item -LiteralPath $job.Out, $job.Err -Force -ErrorAction SilentlyContinue
-                $f = Get-IcaclsFailureCount $lines
-                if ($f -lt 0) { if ($job.Proc.ExitCode -eq 0) { $f = 0 } else { $f = 1 } }
-                foreach ($l in (Get-IcaclsErrorLines $lines)) { Write-Log ('icacls: ' + $l) -Level Detail -FileOnly }
-                $failures += $f
-                if ($f -gt 0) { Write-Log ('Deep   : {0} failure(s) in {1}' -f $f, $job.Path) -Level Warn }
-                else { Write-Log ('Deep   : done ' + $job.Path) -Level Ok }
-                $null = $running.Remove($job)
-            }
-        }
-        if ($running.Count -gt 0) { Start-Sleep -Milliseconds $script:PollMs }
-    }
-    return $failures
 }
 
 function Read-Marker {
@@ -965,13 +1274,30 @@ function Invoke-PermissionPass {
         [string]$ImagePath,
         [string]$AccessLevel,
         [bool]$AllUsers,
-        [bool]$DeepMode
+        [bool]$DeepMode,
+        [bool]$AccessGiven
     )
     $sids = @($TargetSid)
     if ($AllUsers) { $sids += $script:AllUsersSid }
-    $grants = Get-GrantArguments -Sids $sids -Access $AccessLevel
 
     $marker = Read-Marker -Root ($DriveLetter + ':\')
+    if (-not $AccessGiven) {
+        $recorded = Get-RecordedAccess -Marker $marker -Sids $sids
+        if ($recorded -and $recorded -ne $AccessLevel) {
+            Write-Log ('Access : keeping {0} from the last pass on this diff.' -f $recorded) -Level Detail
+            $AccessLevel = $recorded
+        }
+    }
+
+    $grants = Get-GrantArguments -Sids $sids -Access $AccessLevel
+    $fileGrants = Get-GrantArguments -Sids $sids -Access $AccessLevel -NoInherit
+    # \Users only needs to be listable. Each profile root gets its own grant.
+    $listGrants = Get-GrantArguments -Sids $sids -Access 'RX' -NoInherit
+
+    $higher = Get-HigherGrantedAccess -Marker $marker -Sids $sids -Access $AccessLevel
+    if ($higher) {
+        Stop-Tool 1 ('This diff already grants {0}. Run with -Reset to apply {1}.' -f $higher, $AccessLevel)
+    }
     if (-not $DeepMode -and (Test-MarkerComplete -Marker $marker -Sids $sids -Access $AccessLevel)) {
         Write-Log 'Perms  : already granted for this user on this diff, skipping.' -Level Detail
         return 0
@@ -979,6 +1305,7 @@ function Invoke-PermissionPass {
 
     $usersPath = $DriveLetter + ':\Users'
     $totalFailures = 0
+    $script:FailureStats = @{ AccessDenied = 0; NotFound = 0; Other = 0 }
     $sw = [Diagnostics.Stopwatch]::StartNew()
 
     if (-not (Test-Path -LiteralPath $usersPath)) {
@@ -988,34 +1315,48 @@ function Invoke-PermissionPass {
         $totalFailures++
     } else {
         Write-Log 'Perms  : unlocking profile folders (first mount for this user may take a moment)...' -Level Info
-        $res = Invoke-GrantWithRetry -Path $usersPath -Grants $grants -DriveLetter $DriveLetter
-        $totalFailures += $res.Failures
-        $profiles = @(Get-ChildDirectories $usersPath | ForEach-Object { $_.FullName })
-
+        if (-not (Test-HasAllSids -Path $usersPath -Sids $sids -Access 'RX')) {
+            $res = Invoke-GrantWithRetry -Path $usersPath -Grants $listGrants -DriveLetter $DriveLetter
+            $totalFailures += $res.Failures
+        }
+        $profiles = @(Get-ChildDirectories $usersPath)
         if ($DeepMode) {
-            foreach ($p in $profiles) {
-                $r = Invoke-GrantWithRetry -Path $p -Grants $grants -DriveLetter $DriveLetter
-                $totalFailures += $r.Failures
-            }
-            Write-Log ('Deep   : recursive grant over {0} profile(s), {1} at a time.' -f $profiles.Count, $script:DeepParallel) -Level Info
-            $totalFailures += (Invoke-DeepGrant -Profiles $profiles -Grants $grants -DriveLetter $DriveLetter)
-        } else {
-            foreach ($p in $profiles) {
-                $name = [IO.Path]::GetFileName($p)
-                $r = Invoke-GrantWithRetry -Path $p -Grants $grants -DriveLetter $DriveLetter
-                $v = Invoke-VerifyAndRepair -ProfilePath $p -Sids $sids -Grants $grants -DriveLetter $DriveLetter
-                $f = $r.Failures + $v.Failures
+            Write-Log ('Deep   : full walk of {0} profile(s).' -f $profiles.Count) -Level Info
+        }
+
+        foreach ($p in $profiles) {
+            $name = [IO.Path]::GetFileName($p)
+            if ($DeepMode) {
+                $f = Invoke-SafeTreeGrant -Root $p -Grants $grants -FileGrants $fileGrants -DriveLetter $DriveLetter
                 $totalFailures += $f
                 if ($f -gt 0) {
-                    Write-Log ('  {0}: {1} failure(s), {2} subtree(s) repaired' -f $name, $f, $v.Repaired) -Level Warn
+                    Write-Log ('  {0}: {1} failure(s)' -f $name, $f) -Level Warn
                 } else {
-                    Write-Log ('  {0}: ok ({1} folders checked, {2} subtree(s) repaired)' -f $name, $v.Checked, $v.Repaired) -Level Ok
+                    Write-Log ('  {0}: ok' -f $name) -Level Ok
                 }
+                continue
+            }
+            # The root grant propagates to everything that inherits. Skip it
+            # when the ACE is already there, so a retry costs a walk, not a
+            # full propagation.
+            $f = 0
+            if (-not (Test-HasAllSids -Path $p -Sids $sids -Access $AccessLevel)) {
+                $f += (Invoke-GrantWithRetry -Path $p -Grants $grants -DriveLetter $DriveLetter).Failures
+            }
+            $v = Invoke-VerifyAndRepair -ProfilePath $p -Sids $sids -Access $AccessLevel -Grants $grants -FileGrants $fileGrants -DriveLetter $DriveLetter
+            $f += $v.Failures
+            $totalFailures += $f
+            if ($f -gt 0) {
+                Write-Log ('  {0}: {1} failure(s), {2} subtree(s) repaired' -f $name, $f, $v.Repaired) -Level Warn
+            } else {
+                Write-Log ('  {0}: ok ({1} folders checked, {2} subtree(s) repaired)' -f $name, $v.Checked, $v.Repaired) -Level Ok
             }
         }
     }
 
-    Write-Log ('Perms  : finished in {0:N1} s, {1} failure(s).' -f $sw.Elapsed.TotalSeconds, $totalFailures) -Level Detail
+    $summary = ''
+    if ($totalFailures -gt 0) { $summary = ' (' + (Format-FailureSummary -Total $totalFailures -Stats $script:FailureStats) + ')' }
+    Write-Log ('Perms  : finished in {0:N1} s, {1} failure(s){2}.' -f $sw.Elapsed.TotalSeconds, $totalFailures, $summary) -Level Detail
 
     $parent = Get-Item -LiteralPath $ImagePath -Force
     if (-not $marker) { $marker = New-Marker -Version $ScriptVersion -ParentSize $parent.Length -ParentLastWriteUtc $parent.LastWriteTimeUtc }
@@ -1164,8 +1505,10 @@ function Invoke-Main {
     }
 
     $attached = Get-DiffAttached $diffPath
+    $permissionFlags = [bool]($Deep -or $GrantAllUsers -or $Sid -or $script:AccessGiven)
+    $action = Resolve-Action -Mount ([bool]$Mount) -Unmount ([bool]$Unmount) -Reset ([bool]$Reset) -PermissionFlags $permissionFlags -Attached $attached
 
-    if ($Unmount -or (-not $Mount -and -not $Reset -and $attached)) {
+    if ($action -eq 'unmount') {
         if (-not $attached) {
             Write-Log 'Status : not mounted, nothing to do.' -Level Ok
             return
@@ -1175,10 +1518,10 @@ function Invoke-Main {
         return
     }
 
-    if ($Reset) {
+    if ($action -eq 'reset') {
         if ($attached) {
             Write-Log 'Reset  : unmounting...' -Level Info
-            Dismount-Diff $diffPath
+            Dismount-Diff $diffPath -ForReset
             $attached = $false
         }
         if (Test-Path -LiteralPath $diffPath) {
@@ -1212,7 +1555,7 @@ function Invoke-Main {
     $sidPick = Get-TargetSid -OverrideSid $Sid
     Write-Log ('User   : {0} {1} (from {2})' -f $sidPick.Sid, (Get-SidDisplayName $sidPick.Sid), $sidPick.Source) -Level Detail
 
-    $failures = Invoke-PermissionPass -DriveLetter $letter -TargetSid $sidPick.Sid -ImagePath $imagePath -AccessLevel $Access -AllUsers ([bool]$GrantAllUsers) -DeepMode ([bool]$Deep)
+    $failures = Invoke-PermissionPass -DriveLetter $letter -TargetSid $sidPick.Sid -ImagePath $imagePath -AccessLevel $Access -AllUsers ([bool]$GrantAllUsers) -DeepMode ([bool]$Deep) -AccessGiven $script:AccessGiven
 
     $root = $letter + ':\'
     try {
@@ -1224,7 +1567,7 @@ function Invoke-Main {
     Write-Host ''
     Write-Log ('Opened : {0} ({1:N1} GB)' -f $root, ($target.Size / 1GB)) -Level Ok
     if ($failures -gt 0) {
-        Write-Log ('{0} permission failure(s). Some folders may still prompt. The next mount retries. Details in the log.' -f $failures) -Level Warn
+        Write-Log ('{0} permission failure(s): {1}. Run VHDOneClick with -Mount to retry. Details in the log.' -f $failures, (Format-FailureSummary -Total $failures -Stats $script:FailureStats)) -Level Warn
         $script:ExitCode = 2
         Wait-OnError
         return
@@ -1239,6 +1582,9 @@ function Main {
     } catch {
         if ("$_" -ne 'VHDOneClick.Stop') {
             Write-Log ('Unexpected error: ' + $_.Exception.Message) -Level Error
+            Write-Log ('Type   : ' + $_.Exception.GetType().FullName) -Level Detail -FileOnly
+            Write-Log ('Where  : ' + $_.InvocationInfo.PositionMessage) -Level Detail -FileOnly
+            Write-Log ('Detail : ' + $_.Exception.ToString()) -Level Detail -FileOnly
             Write-Log ($_.ScriptStackTrace) -Level Detail -FileOnly
             $script:ExitCode = 1
         }

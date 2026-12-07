@@ -2,25 +2,35 @@
 # files (GitHub windows-latest, or a local Windows VM).
 #
 #   powershell -NoProfile -File tests\Integration.ps1 -Exe out\VHDOneClick.exe
-#   powershell -NoProfile -File tests\Integration.ps1        (runs the .ps1)
+#   powershell -NoProfile -File tests\Integration.ps1 -Script out\VHDOneClick-Main.ps1
+#   powershell -NoProfile -File tests\Integration.ps1        (runs the repo .ps1)
 #
 # Builds a small NTFS image with a Users\test profile that has explicit,
-# protected DACLs and junctions pointing at a host folder, runs the tool
-# against it with a fake SID, and checks the spec's acceptance points:
-# ACE present, host ACLs untouched, parent read-only and unchanged,
-# marker hidden inside the diff, logs next to the image, toggle works.
+# protected DACLs, and every way out of the image a link can offer: a
+# junction, a directory symlink, a file symlink and a volume mount point,
+# all aimed at the host. Runs the tool against it with a fake SID, in normal
+# and -Deep mode, and checks: ACEs present (past MAX_PATH and behind a
+# SYSTEM-only folder too), host ACLs untouched, parent read-only and
+# unchanged, marker hidden inside the diff, logs next to the image, toggle,
+# permission flags never unmounting, and the access downgrade guard.
+#
+# Run it against old code once before trusting it: the host checks must fail
+# there, or they are not testing anything.
 
 param(
     [string]$Exe,
+    [string]$Script,
     [string]$WorkDir = (Join-Path ([IO.Path]::GetTempPath()) ('vhdoneclick-it-' + [IO.Path]::GetRandomFileName()))
 )
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $mainScript = Join-Path $repo 'VHDOneClick-Main.ps1'
+if ($Script) { $mainScript = (Resolve-Path -LiteralPath $Script).Path }
 $fakeSid = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
 $hostDir = Join-Path $env:SystemDrive ('vhdoneclick-host-' + [IO.Path]::GetRandomFileName())
 $failures = New-Object System.Collections.Generic.List[string]
+$substLetters = New-Object System.Collections.Generic.List[string]
 
 function Assert-True {
     param([bool]$Condition, [string]$What)
@@ -53,10 +63,53 @@ function Get-FreeLetter {
     throw 'No free drive letter.'
 }
 
-function Test-HasSid {
+function New-TestVolume {
+    # Creates, formats and attaches a small VHDX; returns its drive letter.
+    param([string]$Path, [string]$Label)
+    $letter = Get-FreeLetter
+    Invoke-DiskPartScript @(
+        ('create vdisk file="{0}" maximum=64 type=expandable' -f $Path),
+        ('select vdisk file="{0}"' -f $Path),
+        'attach vdisk',
+        'convert gpt',
+        'create partition primary',
+        ('format fs=ntfs quick label={0}' -f $Label),
+        ('assign letter={0}' -f $letter)
+    )
+    return $letter
+}
+
+function Use-Subst {
+    # Maps a free letter onto a folder, so paths past MAX_PATH below it can be
+    # created and checked with short paths. Returns 'Q:'.
+    param([string]$Folder)
+    $l = (Get-FreeLetter) + ':'
+    & subst.exe $l $Folder | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "subst $l $Folder failed" }
+    $substLetters.Add($l)
+    return $l
+}
+
+function Remove-Subst {
+    param([string]$Letter)
+    & subst.exe $Letter /D | Out-Null
+    $null = $substLetters.Remove($Letter)
+}
+
+function Get-SidRights {
+    # Allow rights this SID holds on a path, as an int; 0 when none.
     param([string]$Path, [string]$SidValue)
     $rules = (Get-Acl -LiteralPath $Path).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
-    return [bool](@($rules | Where-Object { $_.IdentityReference.Value -eq $SidValue -and $_.AccessControlType -eq 'Allow' }).Count)
+    $mask = 0
+    foreach ($r in $rules) {
+        if ($r.IdentityReference.Value -eq $SidValue -and $r.AccessControlType -eq 'Allow') { $mask = $mask -bor [int]$r.FileSystemRights }
+    }
+    return $mask
+}
+
+function Test-HasSid {
+    param([string]$Path, [string]$SidValue)
+    return ((Get-SidRights -Path $Path -SidValue $SidValue) -ne 0)
 }
 
 function Get-DiffLetter {
@@ -65,46 +118,76 @@ function Get-DiffLetter {
     @(Get-Partition -DiskNumber $di.Number | ForEach-Object { [string]$_.DriveLetter } | Where-Object { $_ -match '^[A-Z]$' }) | Select-Object -First 1
 }
 
+function Get-HostSddl {
+    # Everything a link in the image points at, so one compare covers all.
+    @(
+        (Get-Acl -LiteralPath $hostDir).Sddl,
+        (Get-Acl -LiteralPath (Join-Path $hostDir 'host.txt')).Sddl,
+        (Get-Acl -LiteralPath ($hostVolLetter + ':\')).Sddl,
+        (Get-Acl -LiteralPath ($hostVolLetter + ':\hostvol.txt')).Sddl
+    ) -join '|'
+}
+
 $null = New-Item -ItemType Directory -Path $WorkDir -Force
 $parent = Join-Path $WorkDir 'testimage.vhdx'
 $diff = Join-Path $WorkDir 'testimage.diff.vhdx'
+$hostVol = Join-Path $WorkDir 'hostvol.vhdx'
+$hostVolLetter = $null
+$longSeg = 'L' * 60
+$longRel = @($longSeg, $longSeg, $longSeg, $longSeg) -join '\'
 
 try {
-    # Host folder the junctions point at. Record its ACLs.
+    # Host targets for the links: a folder on the system drive, and a small
+    # separate volume for the mount point, so a broken build cannot touch C:\.
     $null = New-Item -ItemType Directory -Path $hostDir -Force
     Set-Content -LiteralPath (Join-Path $hostDir 'host.txt') -Value 'host'
-    $hostSddlBefore = @(
-        (Get-Acl -LiteralPath $hostDir).Sddl,
-        (Get-Acl -LiteralPath (Join-Path $hostDir 'host.txt')).Sddl
-    )
+    $hostVolLetter = New-TestVolume -Path $hostVol -Label 'HOSTVOL'
+    Set-Content -LiteralPath ($hostVolLetter + ':\hostvol.txt') -Value 'hostvol'
+    $hostVolName = @(& mountvol.exe ($hostVolLetter + ':\') /L | ForEach-Object { $_.Trim() } | Where-Object { $_ -like '\\?\Volume*' }) | Select-Object -First 1
+    if (-not $hostVolName) { throw 'Could not read the host test volume name.' }
+    $hostSddlBefore = Get-HostSddl
 
     # Build the parent image.
-    $L = Get-FreeLetter
-    Invoke-DiskPartScript @(
-        ('create vdisk file="{0}" maximum=256 type=expandable' -f $parent),
-        ('select vdisk file="{0}"' -f $parent),
-        'attach vdisk',
-        'convert gpt',
-        'create partition primary',
-        'format fs=ntfs quick label=VHDTEST',
-        ('assign letter={0}' -f $L)
-    )
+    $L = New-TestVolume -Path $parent -Label 'VHDTEST'
     $R = $L + ':'
     $null = New-Item -ItemType Directory -Path "$R\Windows\System32" -Force
     $null = New-Item -ItemType Directory -Path "$R\Users\test\Documents" -Force
     $null = New-Item -ItemType Directory -Path "$R\Users\test\Private\Deeper" -Force
+    $null = New-Item -ItemType Directory -Path "$R\Users\test\Locked" -Force
     Set-Content -LiteralPath "$R\Users\test\Documents\doc.txt" -Value 'doc'
     Set-Content -LiteralPath "$R\Users\test\Private\Deeper\secret.txt" -Value 'secret'
+    Set-Content -LiteralPath "$R\Users\test\Locked\locked.txt" -Value 'locked'
 
-    # Like a real image: explicit, protected profile root, plus a protected subfolder.
+    # Like a real image: explicit, protected profile root, plus protected subfolders.
     & icacls.exe "$R\Users\test" /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
     & icacls.exe "$R\Users\test\Private" /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
     & icacls.exe "$R\Users\test\Private\Deeper" /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
 
-    # Junctions with absolute host targets: one at profile level (enumeration
-    # must skip it) and one inside a protected subtree (the /T repair runs over it).
+    # A folder only SYSTEM can open, owned by SYSTEM: the tool needs its
+    # takeown fallback to get in.
+    & icacls.exe "$R\Users\test\Locked" /setowner '*S-1-5-18' | Out-Null
+    & icacls.exe "$R\Users\test\Locked" /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' | Out-Null
+
+    # A protected folder whose contents run past MAX_PATH. Built through
+    # subst, since the full path is too long to create directly.
+    $null = New-Item -ItemType Directory -Path "$R\Users\test\Documents\LongTop" -Force
+    & icacls.exe "$R\Users\test\Documents\LongTop" /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+    $q = Use-Subst "$R\Users\test\Documents\LongTop"
+    $null = New-Item -ItemType Directory -Path "$q\$longRel" -Force
+    Set-Content -LiteralPath "$q\$longRel\deep.txt" -Value 'deep'
+    Remove-Subst $q
+
+    # Every kind of link, aimed at the host. Some at profile level
+    # (enumeration must skip them), some inside a protected subtree (the
+    # repair runs over them).
     & cmd.exe /c mklink /J "$R\Users\test\Application Data" "$hostDir" | Out-Null
     & cmd.exe /c mklink /J "$R\Users\test\Private\HostLink" "$hostDir" | Out-Null
+    & cmd.exe /c mklink /D "$R\Users\test\HostDirLink" "$hostDir" | Out-Null
+    & cmd.exe /c mklink /D "$R\Users\test\Private\HostDirLink" "$hostDir" | Out-Null
+    & cmd.exe /c mklink "$R\Users\test\Private\host-file-link.txt" (Join-Path $hostDir 'host.txt') | Out-Null
+    $null = New-Item -ItemType Directory -Path "$R\Users\test\Private\Vol" -Force
+    & mountvol.exe "$R\Users\test\Private\Vol" $hostVolName | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'mountvol could not create the test mount point.' }
 
     Dismount-DiskImage -ImagePath $parent | Out-Null
     $hashBefore = (Get-FileHash -LiteralPath $parent -Algorithm SHA256).Hash
@@ -113,7 +196,7 @@ try {
     $code = Invoke-Tool @('-ShowVersion')
     Assert-True ($code -eq 0) '-ShowVersion exits 0'
 
-    # First mount.
+    # First mount, normal mode, default access F.
     $code = Invoke-Tool @('-Image', $parent, '-Sid', $fakeSid, '-Mount')
     Assert-True ($code -eq 0) ('first mount exits 0 (got {0})' -f $code)
     Assert-True ((Get-DiskImage -ImagePath $diff).Attached) 'diff is attached'
@@ -125,13 +208,10 @@ try {
     Assert-True (Test-HasSid "$X\Users\test\Documents" $fakeSid) 'ACE inherited by Documents'
     Assert-True (Test-HasSid "$X\Users\test\Documents\doc.txt" $fakeSid) 'ACE inherited by a file'
     Assert-True (Test-HasSid "$X\Users\test\Private" $fakeSid) 'ACE on protected subfolder (repair)'
-    Assert-True (Test-HasSid "$X\Users\test\Private\Deeper\secret.txt" $fakeSid) 'ACE under nested protected folder (repair /T)'
-
-    $hostSddlAfter = @(
-        (Get-Acl -LiteralPath $hostDir).Sddl,
-        (Get-Acl -LiteralPath (Join-Path $hostDir 'host.txt')).Sddl
-    )
-    Assert-True (($hostSddlBefore -join '|') -eq ($hostSddlAfter -join '|')) 'host folder ACLs untouched through junctions'
+    Assert-True (Test-HasSid "$X\Users\test\Private\Deeper\secret.txt" $fakeSid) 'ACE under nested protected folder (repair)'
+    Assert-True (Test-HasSid "$X\Users\test\Locked" $fakeSid) 'ACE on SYSTEM-only folder (takeown fallback)'
+    Assert-True (Test-HasSid "$X\Users\test\Locked\locked.txt" $fakeSid) 'ACE on a file in the SYSTEM-only folder'
+    Assert-True ((Get-HostSddl) -eq $hostSddlBefore) 'host ACLs untouched by the normal pass (junction, symlinks, mount point)'
 
     Assert-True ((Get-Item -LiteralPath $parent).IsReadOnly) 'parent is read-only'
 
@@ -147,6 +227,21 @@ try {
     $logs = @(Get-ChildItem -LiteralPath (Join-Path $WorkDir 'VHDOneClick-logs') -Filter '*.log' -ErrorAction SilentlyContinue)
     Assert-True ($logs.Count -ge 1) 'log written next to the image'
 
+    # Lowering the access level on an existing diff must stop, not silently keep F.
+    $code = Invoke-Tool @('-Image', $parent, '-Sid', $fakeSid, '-Mount', '-Access', 'RX')
+    Assert-True ($code -eq 1) ('-Access RX over an F diff exits 1 (got {0})' -f $code)
+    Assert-True ((Get-DiskImage -ImagePath $diff).Attached) 'still mounted after the refused downgrade'
+
+    # Permission flags on a mounted image re-run the pass instead of unmounting.
+    $code = Invoke-Tool @('-Image', $parent, '-Sid', $fakeSid, '-Deep')
+    Assert-True ($code -eq 0) ('-Deep on a mounted image exits 0 (got {0})' -f $code)
+    Assert-True ((Get-DiskImage -ImagePath $diff).Attached) '-Deep without -Mount did not unmount'
+    Assert-True ((Get-HostSddl) -eq $hostSddlBefore) 'host ACLs untouched by -Deep (junction, symlinks, mount point)'
+    $q = Use-Subst "$X\Users\test\Documents\LongTop"
+    Assert-True (Test-HasSid "$q\$longRel" $fakeSid) 'ACE on a folder past MAX_PATH after -Deep'
+    Assert-True (Test-HasSid "$q\$longRel\deep.txt" $fakeSid) 'ACE on a file past MAX_PATH after -Deep'
+    Remove-Subst $q
+
     # Toggle: no arguments unmounts.
     $code = Invoke-Tool @('-Image', $parent)
     Assert-True ($code -eq 0) 'second run exits 0'
@@ -161,6 +256,16 @@ try {
     Assert-True ($sw.Elapsed.TotalSeconds -lt 15) 'remount is quick (CI allowance 15 s; spec target 5 s on real hardware)'
     $null = Invoke-Tool @('-Image', $parent, '-Unmount')
     Assert-True (-not (Get-DiskImage -ImagePath $diff).Attached) '-Unmount unmounted'
+
+    # -Reset applies a lower level on a fresh diff.
+    $code = Invoke-Tool @('-Image', $parent, '-Sid', $fakeSid, '-Reset', '-Access', 'RX')
+    Assert-True ($code -eq 0) ('-Reset -Access RX exits 0 (got {0})' -f $code)
+    $X = (Get-DiffLetter $diff) + ':'
+    $rx = [int][Security.AccessControl.FileSystemRights]::ReadAndExecute
+    $full = [int][Security.AccessControl.FileSystemRights]::FullControl
+    $rights = Get-SidRights -Path "$X\Users\test" -SidValue $fakeSid
+    Assert-True ((($rights -band $rx) -eq $rx) -and (($rights -band $full) -ne $full)) 'after -Reset -Access RX the profile root grants ReadAndExecute, not FullControl'
+    $null = Invoke-Tool @('-Image', $parent, '-Unmount')
 
     # Two images: no -Image and no console must fail instead of guessing.
     Copy-Item -LiteralPath $parent -Destination (Join-Path $WorkDir 'second.vhdx')
@@ -180,9 +285,11 @@ try {
 
     $hashAfter = (Get-FileHash -LiteralPath $parent -Algorithm SHA256).Hash
     Assert-True ($hashBefore -eq $hashAfter) 'parent SHA-256 unchanged'
+    Assert-True ((Get-HostSddl) -eq $hostSddlBefore) 'host ACLs untouched at the end'
 }
 finally {
-    foreach ($p in @($diff, $parent, (Join-Path $WorkDir 'second.vhdx'))) {
+    foreach ($l in @($substLetters)) { & subst.exe $l /D 2>&1 | Out-Null }
+    foreach ($p in @($diff, $parent, (Join-Path $WorkDir 'second.vhdx'), $hostVol)) {
         if (Test-Path -LiteralPath $p) {
             Dismount-DiskImage -ImagePath $p -ErrorAction SilentlyContinue | Out-Null
         }

@@ -6,9 +6,18 @@ param([string]$Root = '.')
 
 $problems = New-Object System.Collections.Generic.List[string]
 
-$files = @(Get-ChildItem -LiteralPath $Root -Recurse -File |
+$rootFull = (Resolve-Path -LiteralPath $Root).Path.TrimEnd('\', '/')
+
+# The exclusion matches the path below Root, not the full path, so a clone
+# that itself sits under a folder named build or out is still checked.
+$files = @(Get-ChildItem -LiteralPath $rootFull -Recurse -File |
     Where-Object { $_.Extension -in '.ps1', '.psm1', '.psd1' } |
-    Where-Object { $_.FullName -notmatch '[\\/](build|out|\.git)[\\/]' })
+    Where-Object { $_.FullName.Substring($rootFull.Length) -notmatch '^[\\/](.*[\\/])?(build|out|\.git)[\\/]' })
+
+if ($files.Count -eq 0) {
+    Write-Output ('FAIL no PowerShell files found under ' + $rootFull)
+    exit 1
+}
 
 foreach ($f in $files) {
     $bytes = [IO.File]::ReadAllBytes($f.FullName)
